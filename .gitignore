@@ -1,0 +1,12 @@
+# Recordings, transcripts and settings of the user
+/data/
+/backup-*/
+
+# The library with the models: downloaded by prepare.ps1
+/tinyasr/
+
+# The first command line experiment, a separate project
+/tinyasr-cli/
+
+target/
+*.log
