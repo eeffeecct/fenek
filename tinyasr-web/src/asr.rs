@@ -1178,6 +1178,11 @@ impl LangShare {
         self.0.iter().find(|(l, _)| l == lang).map_or(0, |(_, n)| *n)
     }
 
+    /// The language with the most words.
+    pub fn main(&self) -> Option<&str> {
+        self.0.iter().filter(|(_, n)| *n > 0).max_by_key(|(_, n)| *n).map(|(l, _)| l.as_str())
+    }
+
     /// "ru", "en" or "ru+en": a language gets into the label if it has at least 2% of the words.
     pub fn label(&self, main: &str) -> String {
         let total: usize = self.0.iter().map(|(_, n)| n).sum();

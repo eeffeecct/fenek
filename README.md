@@ -64,7 +64,7 @@ $id = $job.items[0].id
 (Invoke-RestMethod "$api/history/$id").status                                  # queued, processing, done, error
 Invoke-WebRequest "$api/history/$id/export?format=srt" -OutFile lecture.srt    # txt, timed, srt, vtt, notes
 
-Invoke-RestMethod "$api/notes/$id" -Method Post                                # start writing notes
+Invoke-RestMethod "$api/notes/$id" -Method Post                                # start writing notes, {"lang": "en"} picks the language
 (Invoke-RestMethod "$api/notes/$id").state                                     # queued, working, done, error
 ```
 
@@ -77,6 +77,8 @@ Russian and English work at once. For the other languages press "Another languag
 ## Notes
 
 The Notes tab of a recording turns the transcript into a short summary and a list of topics with their main points. Every topic has a time: press it to listen to that place. The notes can be copied or saved as Markdown.
+
+The notes are in the language most of the recording is in, Russian or English; the other one can be picked before writing. For recordings in other languages the language of the interface is suggested.
 
 They are written by [Qwen3.5 4B](https://huggingface.co/Qwen/Qwen3.5-4B), which runs in [llama.cpp](https://github.com/ggml-org/llama.cpp) on the processor. Download both once, 2.8 GB:
 

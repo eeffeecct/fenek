@@ -1,5 +1,6 @@
 import { $, api, clock, el, icon, span, store } from '/util.js';
 import { explain, t } from '/lang.js';
+import { choice, dialog } from '/ui.js';
 
 const BUSY = ['queued', 'waiting', 'starting', 'working'];
 /** Fewer words than this have nothing to shorten. The same number is in notes.rs. */
@@ -40,6 +41,7 @@ export class Notes {
     this.sections = [];
     this.rows = [];
     this.now = -1;
+    this.wanted = null;
     this.feed.replaceChildren();
     this.brief = this.card = this.typing = this.sign = null;
   }
@@ -184,8 +186,9 @@ export class Notes {
       return box;
     }
     box.append(el('p', '', t('A neural network will read the text and write down the main points by topic, with the time of each. It runs on this computer, nothing is sent to the internet.')));
+    box.append(this.language(this.wanted ?? this.state.lang, (v) => (this.wanted = v)));
     const button = el('button', 'btn', t('Make notes'));
-    button.onclick = () => this.make();
+    button.onclick = () => this.make(false, this.wanted ?? this.state.lang);
     const secs = this.rec.word_count * store.get('notesPace', USUAL_PACE);
     const end = el('div', 'hello-do');
     end.append(button, el('small', '', t('About {0}', span(Math.max(60, secs)))));
@@ -193,9 +196,30 @@ export class Notes {
     return box;
   }
 
-  make(again = false) {
+  /** The language to write in: the one of the recording until another is picked. */
+  language(value, onPick) {
+    const row = el('div', 'set');
+    const name = t('Language of the notes');
+    const pick = choice([['ru', 'Русский'], ['en', 'English']], value, 'tabs', onPick);
+    pick.setAttribute('aria-label', name);
+    row.append(el('div', '', name), pick);
+    return row;
+  }
+
+  askAgain() {
+    let { lang } = this.state;
+    dialog({
+      title: t('Make the notes again'),
+      body: [el('p', '', t('The present notes will be replaced with new ones')), this.language(lang, (v) => (lang = v))],
+      okText: t('Make'),
+      ok: () => void this.make(true, lang),
+    });
+  }
+
+  /** Without `lang` the notes stay in the language they were in. */
+  make(again = false, lang = 'auto') {
     const { id } = this;
-    return api(`notes/${id}`, 'POST', { again }).then((state) => this.update(state), this.onError);
+    return api(`notes/${id}`, 'POST', { again, lang }).then((state) => this.update(state), this.onError);
   }
 
   stop() {

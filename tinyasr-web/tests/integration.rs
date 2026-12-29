@@ -1333,8 +1333,9 @@ fn notes_are_written_stopped_continued_and_marked_as_outdated() {
         return;
     }
 
+    // The window is in English, the recording is in Russian: the notes have to be in Russian too.
     let make = |body: &str| {
-        let resp = http_request(port, "POST", "/api/notes/long", &[("X-UI-Language", "ru")], body.as_bytes()).unwrap();
+        let resp = http_request(port, "POST", "/api/notes/long", &[("X-UI-Language", "en")], body.as_bytes()).unwrap();
         assert_eq!(resp.status, 202, "{}", resp.body_str());
     };
     let wait = |wanted: &str| {
@@ -1351,8 +1352,10 @@ fn notes_are_written_stopped_continued_and_marked_as_outdated() {
     };
 
     // Stopping is quick, even while the model is reading.
-    make("{}");
-    wait("working");
+    assert_eq!(post(port, "/api/notes/long", "{\"lang\":\"de\"}").status, 400);
+    assert_eq!(text(&state("long"), "lang"), "ru");
+    make("{\"lang\":\"en\"}");
+    assert_eq!(text(&wait("working"), "lang"), "en", "the picked language wins");
     let began = Instant::now();
     assert_eq!(post(port, "/api/notes/long/stop", "").status, 200);
     wait("none");
@@ -1367,6 +1370,7 @@ fn notes_are_written_stopped_continued_and_marked_as_outdated() {
     assert!(starts.is_sorted() && starts.iter().all(|s| [0.0, 60.0, 120.0].contains(s)), "{starts:?}");
     let all = http_request(port, "GET", "/api/notes/long", &[], &[]).unwrap().body_str().to_lowercase();
     assert!(all.contains("пул") && all.contains("пятниц"), "{all}");
+    assert_eq!(text(&done, "lang"), "ru");
     assert_eq!(done.get("stale").and_then(JsonValue::as_bool), Some(false));
     let shown = std::iter::from_fn(|| Some(events.next())).take_while(|e| e.event != "notes" || text(&e.data, "state") != "done").count();
     assert!(shown > 20, "the notes appear while they are being written: {shown}");

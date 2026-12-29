@@ -14,8 +14,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::asr::LangShare;
 use crate::jobs::{JobError, JobManager, Notice};
 use crate::json::{JsonValue, escape_json, parse_json, write_escaped_string};
+use crate::lang;
 use crate::llm::{self, Llm, LlmError, Question};
 use crate::platform::KeepAwake;
 use crate::storage::{HistoryRecord, StorageError, round3};
@@ -60,6 +62,8 @@ pub struct Notes {
     /// How many words and corrections the text had: if it is different now, the notes are out of date.
     pub words: usize,
     pub edits: usize,
+    /// The language they are written in. Empty in the notes made before there was a choice.
+    pub lang: String,
     /// How long the work took, s.
     pub spent: f32,
 }
@@ -84,11 +88,12 @@ impl Notes {
 
     fn to_json(&self) -> String {
         let mut out = format!(
-            "{{\"done\":{},\"upto\":{},\"words\":{},\"edits\":{},\"spent\":{},\"brief\":{},\"sections\":",
+            "{{\"done\":{},\"upto\":{},\"words\":{},\"edits\":{},\"lang\":{},\"spent\":{},\"brief\":{},\"sections\":",
             self.done,
             round3(self.upto),
             self.words,
             self.edits,
+            escape_json(&self.lang),
             round3(self.spent),
             escape_json(&self.brief)
         );
@@ -115,9 +120,23 @@ impl Notes {
             done: val.get("done").and_then(JsonValue::as_bool).unwrap_or(false),
             words: count("words"),
             edits: count("edits"),
+            lang: val.get("lang").and_then(text).unwrap_or_default(),
             spent: num("spent"),
         })
     }
+}
+
+// --- Language ---
+
+/// The language to write notes in by its code: "ru" or "en".
+pub fn known(code: &str) -> Option<&'static str> {
+    ["ru", "en"].into_iter().find(|l| *l == code)
+}
+
+/// The language most of the recording is in. If notes cannot be written in it, the language of the interface.
+fn main_lang(rec: &HistoryRecord) -> &'static str {
+    let share = LangShare::from_paragraphs(&rec.paragraphs);
+    known(share.main().unwrap_or(&rec.lang)).unwrap_or_else(lang::current)
 }
 
 // --- What is said to the model ---
@@ -460,11 +479,12 @@ impl NoteTaker {
 
     /// `sections` replace the ones on the page starting from number `base`.
     fn state(&self, id: &str, notes: &Notes, base: usize, sections: &[Section]) -> String {
-        let (stage, ready, left) = {
+        let (stage, ready, left, writing) = {
             let tasks = lock(&self.tasks);
             let task = tasks.iter().find(|t| t.id == id);
-            (task.map(|t| t.stage), task.map_or(0.0, |t| t.ready), task.and_then(|t| t.left))
+            (task.map(|t| t.stage), task.map_or(0.0, |t| t.ready), task.and_then(|t| t.left), task.map(|t| t.lang))
         };
+        let lang = writing.unwrap_or_else(|| self.lang_for(id, notes));
         let error = lock(&self.failed).as_ref().filter(|(failed, _)| failed == id).map(|(_, why)| why.clone());
         let state = match stage {
             Some(Stage::Queued) => "queued",
@@ -479,7 +499,7 @@ impl NoteTaker {
         let stale = notes.upto > 0.0
             && self.jobs.summary(id).is_some_and(|m| (m.word_count, m.edits) != (notes.words, notes.edits));
         let mut out = format!(
-            "{{\"id\":{},\"state\":\"{state}\",\"model\":{},\"error\":{},\"ready\":{},\"left\":{},\"upto\":{},\
+            "{{\"id\":{},\"state\":\"{state}\",\"lang\":\"{lang}\",\"model\":{},\"error\":{},\"ready\":{},\"left\":{},\"upto\":{},\
              \"spent\":{},\"stale\":{stale},\"brief\":{},\"base\":{base},\"sections\":",
             escape_json(id),
             llm::find(&self.llm_dir).is_some(),
@@ -495,8 +515,15 @@ impl NoteTaker {
         out
     }
 
-    /// Starts or continues. `again`: throw away what is ready. `lang` is the language to write in.
-    pub fn make(&self, id: &str, lang: &'static str, again: bool) -> Result<String, JobError> {
+    /// The language the notes are in or, if there are none yet, the one to suggest.
+    fn lang_for(&self, id: &str, notes: &Notes) -> &'static str {
+        known(&notes.lang)
+            .or_else(|| self.jobs.get_record(id).map(|rec| main_lang(&rec)))
+            .unwrap_or_else(lang::current)
+    }
+
+    /// Starts or continues. `again`: throw away what is ready. `lang` is the language to write in, if it was picked.
+    pub fn make(&self, id: &str, lang: Option<&'static str>, again: bool) -> Result<String, JobError> {
         let meta = self.jobs.summary(id).ok_or_else(|| StorageError::NotFound(id.to_string()))?;
         if meta.is_active() {
             return Err(JobError::Busy);
@@ -507,10 +534,14 @@ impl NoteTaker {
         if llm::find(&self.llm_dir).is_none() {
             return Err(StorageError::InvalidInput("The neural network is not downloaded".to_string()).into());
         }
+        let old = self.get(id).unwrap_or_default();
+        let anew = again || old.done;
+        // What is half written goes on in the same language.
+        let lang = lang.filter(|_| anew || old.upto == 0.0).unwrap_or_else(|| self.lang_for(id, &old));
         {
             let mut tasks = lock(&self.tasks);
             if !tasks.iter().any(|t| t.id == id) {
-                if again || self.get(id).is_some_and(|n| n.done) {
+                if anew {
                     let _ = fs::remove_file(self.file(id));
                 }
                 lock(&self.failed).take_if(|(failed, _)| failed == id);
@@ -611,6 +642,7 @@ impl NoteTaker {
         let rec = self.jobs.get_record(id).ok_or(LlmError::Cancelled)?;
         let mut notes = self.get(id).unwrap_or_default();
         (notes.words, notes.edits) = (rec.word_count, rec.edits);
+        notes.lang = lang.to_string();
         let text = lines(&rec, notes.upto);
         let parts = split(&text);
         let (system, summary) = if lang == "ru" { (NOTES_RU, BRIEF_RU) } else { (NOTES_EN, BRIEF_EN) };
@@ -844,10 +876,28 @@ mod tests {
             done: true,
             words: 100,
             edits: 2,
+            lang: "ru".into(),
             spent: 60.5,
         };
         assert_eq!(Notes::from_json(&parse_json(&notes.to_json()).unwrap()), Some(notes.clone()));
         assert_eq!(to_markdown("Лекция", &notes), "# Лекция\n\nГлавное \"тут\".\n\n## Тема [1:02:05]\n\n- Раз\n- Два\n");
+    }
+
+    #[test]
+    fn notes_are_in_the_language_of_most_words() {
+        let spoken = |parts: &[(&str, usize)]| {
+            let part = |&(lang, words): &(&str, usize)| ParagraphItem { lang: Some(lang.into()), ..para(0.0, words) };
+            record(parts.iter().map(part).collect())
+        };
+        // The order of the paragraphs and the number of them do not matter.
+        assert_eq!(main_lang(&spoken(&[("en", 5), ("ru", 60), ("en", 5)])), "ru");
+        assert_eq!(main_lang(&spoken(&[("ru", 20), ("en", 90), ("ru", 30)])), "en");
+        assert_eq!(main_lang(&spoken(&[("de", 90), ("ru", 10)])), lang::current(), "there are no instructions in German");
+        // Old recordings keep only the common language.
+        let mut old = record(vec![para(0.0, 5)]);
+        old.lang = "ru".into();
+        assert_eq!(main_lang(&old), "ru");
+        assert_eq!((known("en"), known("de")), (Some("en"), None));
     }
 
     #[test]

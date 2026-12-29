@@ -240,6 +240,7 @@ input::placeholder { color: var(--dim); }
 .invite h3 { font-size: 17px; font-weight: 600; margin-bottom: 7px; }
 .invite p:last-child { margin-bottom: 0; }
 .invite code { display: block; padding: 9px 12px; border-radius: 7px; background: var(--field); font: 13px/1.4 Consolas, monospace; user-select: text; }
+.invite .set { margin-bottom: 10px; }
 .invite .hello-do { align-items: center; gap: 14px; }
 .invite small { color: var(--dim); font-size: 13px; }
 

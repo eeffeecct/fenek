@@ -298,7 +298,12 @@ impl Server {
             }
             ("POST", ["api", "notes", id]) => {
                 let again = body.get("again").and_then(JsonValue::as_bool).unwrap_or(false);
-                self.notes.make(id, lang::current(), again).map_or_else(|e| job_error(&e), |state| Response::json(202, state))
+                let picked = text("lang").filter(|l| *l != "auto");
+                let lang = picked.and_then(notes::known);
+                if lang.is_none() && picked.is_some() {
+                    return json_error(400, "invalid_language", "Notes can be written in Russian or English");
+                }
+                self.notes.make(id, lang, again).map_or_else(|e| job_error(&e), |state| Response::json(202, state))
             }
             ("POST", ["api", "notes", id, "stop"]) => {
                 self.notes.stop(id);

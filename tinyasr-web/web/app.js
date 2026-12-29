@@ -550,7 +550,7 @@ const recordMenu = (rec) => [
   rec.source_exists
     ? { icon: 'folder', text: t('Show in folder'), run: () => api(`history/${rec.id}/reveal`, 'POST').catch(fail) }
     : { icon: 'link', text: t('Locate file'), run: () => relink(rec) },
-  notes.id === rec.id && notes.state?.state === 'done' && { icon: 'notes', text: t('Make the notes again'), run: () => (showTab('notes'), notes.make(true)) },
+  notes.id === rec.id && notes.state?.state === 'done' && { icon: 'notes', text: t('Make the notes again'), run: () => (showTab('notes'), notes.askAgain()) },
   rec.source_exists && !isActive(rec) && { icon: 'again', text: t('Transcribe again'), run: () => askAgain(rec) },
   '-',
   { icon: 'trash', text: t('Delete'), bad: true, run: () => remove(rec) },

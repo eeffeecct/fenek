@@ -5,7 +5,7 @@
 - The program is called TinyASR Tool now, before that it was Fenek. The settings `FENEK_FFMPEG` and `FENEK_FFPROBE` are `TINYASR_TOOL_FFMPEG` and `TINYASR_TOOL_FFPROBE`.
 - Recording from the microphone: the text appears while you speak.
 - The text can be corrected in the window, with undo.
-- Notes: a summary and the main points by topic, written by a neural network on this computer.
+- Notes: a summary and the main points by topic, written by a neural network on this computer. They are in the language of the recording, Russian or English can be picked instead.
 - Over 70 other languages, their models are downloaded when needed.
 - Ukrainian is no longer detected automatically, it is in the list of other languages.
 
