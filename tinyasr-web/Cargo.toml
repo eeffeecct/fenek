@@ -1,17 +1,17 @@
 [package]
-name = "fenek"
+name = "tinyasr-tool"
 version = "1.0.0"
 edition = "2024"
 description = "Offline speech-to-text for audio, video and songs"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/eeffeecct/fenek"
+repository = "https://github.com/eeffeecct/tinyasr-tool"
 publish = false
 
 [dependencies]
 rfd = { version = "0.18.0", default-features = false }
 tao = "0.38.0"
 tinyasr = { path = "../tinyasr" }
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_System_Power", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Power", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 wry = "0.58.2"
 
 [profile.release]

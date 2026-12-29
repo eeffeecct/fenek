@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
 
+use crate::asr::ends_sentence;
 use crate::storage::{HistoryRecord, ParagraphItem, WordItem};
 
 pub fn join_words(words: &[WordItem]) -> String {
@@ -143,10 +144,6 @@ fn sanitize_sec(v: f32) -> f32 {
     if v.is_finite() { v } else { 0.0 }
 }
 
-fn ends_sentence(word: &str) -> bool {
-    let trimmed = word.trim_end_matches(['"', '\'', '»', ')', ']', '”', '’']);
-    trimmed.ends_with(['.', '?', '!', '…'])
-}
 
 pub fn format_srt_timestamp(secs: f32) -> String {
     let clamped = if secs.is_finite() && secs > 0.0 {

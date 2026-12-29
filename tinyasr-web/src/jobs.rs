@@ -11,16 +11,19 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::asr::{
-    AsrEngine, AsrJobFailure, JobSpec, NewWordDelta, Progress, TranscriptionObserver, compute_speed_x,
+    AsrJobFailure, Engines, JobSpec, NewWordDelta, Progress, TranscriptionObserver, compute_speed_x, fixed_languages,
     run_transcription_job,
 };
 use crate::config::Config;
+use crate::edit::retime;
 use crate::ffmpeg::PcmKillHandle;
 use crate::json::write_escaped_string;
+use crate::live::{LiveObserver, LiveSpec, listen};
 use crate::platform::KeepAwake;
 use crate::storage::{
     HistoryRecord, HistorySummary, ParagraphItem, Storage, StorageError, WordItem, apply_meta, round3, to_hex,
 };
+use crate::wav::WavFile;
 
 /// How often unfinished text is written to disk.
 const SAVE_EVERY: Duration = Duration::from_secs(5);
@@ -29,9 +32,12 @@ const SAVE_EVERY: Duration = Duration::from_secs(5);
 const MAX_AUTO_RESUMES: u32 = 3;
 /// Events held for a slow reader. If it falls behind it is disconnected; it reconnects and reads everything again.
 const EVENT_BACKLOG: usize = 2048;
+/// A microphone recording shorter than this and without words was started by accident, s.
+const ACCIDENTAL: f32 = 1.5;
 
 /// `item`: details of a recording changed, `removed`: it was deleted, `chunk`: new words,
-/// `progress`: moved forward, `engine`: the model has loaded or failed to load.
+/// `progress`: moved forward, `partial`: words from the microphone that are not final yet, `engine`: the model has
+/// loaded or failed to load.
 #[derive(Debug, Clone)]
 pub struct Event {
     pub name: &'static str,
@@ -88,12 +94,31 @@ impl Job {
     }
 }
 
+/// The recording from the microphone. There is only one microphone, so there is at most one such recording.
+struct Mic {
+    id: String,
+    sound: mpsc::Sender<Vec<f32>>,
+    wav: WavFile,
+    /// How many samples have arrived since the button was pressed.
+    received: usize,
+}
+
+/// What the last correction changed, to be able to take it back.
+struct Before {
+    id: String,
+    index: usize,
+    para: ParagraphItem,
+    removed: bool,
+}
+
 type Listener = Box<dyn Fn(Notice) + Send + Sync>;
 
 pub struct JobManager {
     cfg: Config,
     storage: Arc<Storage>,
-    engine: OnceLock<Result<AsrEngine, String>>,
+    engine: OnceLock<Result<Engines, String>>,
+    mic: Mutex<Option<Mic>>,
+    before: Mutex<Option<Before>>,
     active: Mutex<HashMap<String, Arc<Job>>>,
     queue: Mutex<VecDeque<String>>,
     queue_cv: Condvar,
@@ -108,6 +133,8 @@ impl JobManager {
             cfg,
             storage,
             engine: OnceLock::new(),
+            mic: Mutex::default(),
+            before: Mutex::default(),
             active: Mutex::default(),
             queue: Mutex::default(),
             queue_cv: Condvar::new(),
@@ -119,7 +146,7 @@ impl JobManager {
 
         let worker = Arc::clone(&mgr);
         thread::Builder::new()
-            .name("fenek-worker".to_string())
+            .name("tool-worker".to_string())
             .spawn(move || worker.work())
             .expect("failed to spawn ASR worker thread");
         mgr
@@ -142,7 +169,7 @@ impl JobManager {
         rx
     }
 
-    fn publish(&self, name: &'static str, data: String) {
+    pub(crate) fn publish(&self, name: &'static str, data: String) {
         let event = Event { name, data: data.into() };
         lock(&self.subscribers).retain(|tx| tx.try_send(event.clone()).is_ok());
     }
@@ -151,7 +178,7 @@ impl JobManager {
         self.publish("item", meta.to_json());
     }
 
-    fn notify(&self, notice: Notice) {
+    pub(crate) fn notify(&self, notice: Notice) {
         if let Some(listener) = self.listener.get() {
             listener(notice);
         }
@@ -175,6 +202,11 @@ impl JobManager {
             Some(job) => Some(lock(&job.rec).clone()),
             None => self.storage.get(id),
         }
+    }
+
+    /// Something is being transcribed or waits for its turn.
+    pub fn is_busy(&self) -> bool {
+        !lock(&self.active).is_empty()
     }
 
     pub fn list_summaries(&self) -> Vec<HistorySummary> {
@@ -271,6 +303,7 @@ impl JobManager {
         rec.speed_x = None;
         rec.lang_prob = None;
         rec.lang = String::new();
+        rec.edits = 0;
         if let Some(mode) = lang_mode {
             rec.lang_mode = mode;
         }
@@ -280,6 +313,10 @@ impl JobManager {
     fn resume_interrupted(&self) {
         for id in self.storage.take_interrupted() {
             let Ok(mut rec) = self.idle_record(&id) else { continue };
+            if rec.source_kind == "mic" {
+                // The length in the header may be out of date: opening the file corrects it.
+                let _ = WavFile::open(Path::new(&rec.source_path));
+            }
             if rec.auto_resumes < MAX_AUTO_RESUMES {
                 rec.auto_resumes += 1;
                 self.launch(prepare_resume(rec));
@@ -288,6 +325,9 @@ impl JobManager {
     }
 
     pub fn cancel(&self, id: &str) -> bool {
+        if self.stop_mic(id) {
+            return true;
+        }
         let Some(job) = self.job(id) else {
             return self.storage.summary(id).is_some();
         };
@@ -311,6 +351,7 @@ impl JobManager {
         if let Some(job) = lock(&self.active).remove(id) {
             job.halt();
         }
+        self.stop_mic(id);
         self.storage.delete(id)?;
         self.publish("removed", format!("{{\"id\":{}}}", crate::json::escape_json(id)));
         Ok(())
@@ -341,6 +382,8 @@ impl JobManager {
     /// The program is closing: save unfinished work so that it can be continued next time.
     pub fn shutdown(&self) {
         self.closing.store(true, Ordering::SeqCst);
+        // Closes the file; what was said last will be transcribed next time.
+        lock(&self.mic).take();
         let active: Vec<Arc<Job>> = lock(&self.active).values().cloned().collect();
         for job in active {
             lock(&job.rec).auto_resumes = 0;
@@ -349,10 +392,208 @@ impl JobManager {
         }
     }
 
+    // --- Corrections ---
+
+    /// Replaces the text of a paragraph. An empty text removes it: then the second value is `None`.
+    /// `was` is the text the person saw: if it is different now, nothing is changed.
+    pub fn edit(
+        &self,
+        id: &str,
+        index: usize,
+        was: &str,
+        text: &str,
+    ) -> Result<(HistorySummary, Option<ParagraphItem>), JobError> {
+        let mut before = lock(&self.before);
+        let mut rec = self.record_to_edit(id)?;
+        let Some(old) = rec.paragraphs.get(index).filter(|p| p.text() == was).cloned() else {
+            return Err(StorageError::InvalidInput("The text has changed, open the recording again".to_string()).into());
+        };
+        let new = retime(&old, text);
+        match &new {
+            Some(para) => rec.paragraphs[index] = para.clone(),
+            None => {
+                rec.paragraphs.remove(index);
+            }
+        }
+        let meta = self.save_edited(rec)?;
+        *before = Some(Before { id: id.to_string(), index, para: old, removed: new.is_none() });
+        Ok((meta, new))
+    }
+
+    /// Takes the last correction back.
+    pub fn undo_edit(&self, id: &str) -> Result<HistorySummary, JobError> {
+        let mut before = lock(&self.before);
+        let mut rec = self.record_to_edit(id)?;
+        let Some(b) = before.take_if(|b| b.id == id && b.index <= rec.paragraphs.len()) else {
+            return Err(StorageError::InvalidInput("There is nothing to undo".to_string()).into());
+        };
+        if b.removed {
+            rec.paragraphs.insert(b.index, b.para);
+        } else if let Some(para) = rec.paragraphs.get_mut(b.index) {
+            *para = b.para;
+        }
+        self.save_edited(rec)
+    }
+
+    fn record_to_edit(&self, id: &str) -> Result<HistoryRecord, JobError> {
+        if self.job(id).is_some() {
+            return Err(JobError::Busy);
+        }
+        Ok(self.storage.get(id).ok_or_else(|| StorageError::NotFound(id.to_string()))?)
+    }
+
+    fn save_edited(&self, mut rec: HistoryRecord) -> Result<HistorySummary, JobError> {
+        rec.edits += 1;
+        rec.refresh_counts();
+        self.storage.update_record(&rec)?;
+        self.publish_item(&rec.meta);
+        Ok(rec.meta)
+    }
+
+    // --- Microphone ---
+
+    /// Starts a recording from the microphone or continues the one with this `id`. The sound comes to [`Self::mic_sound`].
+    pub fn start_mic(self: &Arc<Self>, id: Option<&str>, title: &str, lang_mode: String) -> Result<HistorySummary, JobError> {
+        let mut mic = lock(&self.mic);
+        if mic.is_some() {
+            return Err(JobError::Busy);
+        }
+        let mut rec = match id {
+            Some(id) => {
+                let rec = self.idle_record(id)?;
+                if rec.source_kind != "mic" {
+                    return Err(StorageError::InvalidInput("Only a microphone recording can be continued".to_string()).into());
+                }
+                rec
+            }
+            None => {
+                let (id, created_at) = self.storage.next_id_and_timestamp();
+                let path = self.storage.media_dest_path(&id, "microphone.wav");
+                HistoryRecord {
+                    meta: HistorySummary {
+                        id,
+                        title: title.trim().chars().take(200).collect(),
+                        created_at,
+                        source_path: path.to_string_lossy().into_owned(),
+                        source_kind: "mic".to_string(),
+                        media_type: "audio".to_string(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            }
+        };
+        let wav = WavFile::open(Path::new(&rec.source_path)).map_err(StorageError::Io)?;
+        let offset = wav.secs();
+        rec.status = "recording".to_string();
+        rec.error = None;
+        rec.lang_mode = lang_mode;
+        rec.duration_secs = Some(offset);
+        rec.processed_secs = offset;
+        if id.is_none() {
+            self.storage.insert(&rec)?;
+        }
+
+        let meta = rec.meta.clone();
+        let job = Job::new(rec);
+        lock(&self.active).insert(meta.id.clone(), Arc::clone(&job));
+        self.save(&job);
+        self.publish_item(&meta);
+        let (sound, heard) = mpsc::channel();
+        *mic = Some(Mic { id: meta.id.clone(), sound, wav, received: 0 });
+        drop(mic);
+
+        let mgr = Arc::clone(self);
+        thread::Builder::new()
+            .name("tool-live".to_string())
+            .spawn(move || mgr.listen(&job, offset, &heard))
+            .expect("failed to spawn the live thread");
+        Ok(meta)
+    }
+
+    /// Sound from the page: 16 kHz, mono, 16 bits. `at` is the number of samples sent before it: a piece sent twice
+    /// is not added twice.
+    pub fn mic_sound(&self, id: &str, at: usize, pcm: &[u8]) -> Result<(), JobError> {
+        let mut mic = lock(&self.mic);
+        let Some(mic) = mic.as_mut().filter(|m| m.id == id) else {
+            return Err(StorageError::NotFound(id.to_string()).into());
+        };
+        let known = mic.received.saturating_sub(at).min(pcm.len() / 2);
+        let fresh = &pcm[known * 2..pcm.len() / 2 * 2];
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        mic.wav.write(fresh).map_err(StorageError::Io)?;
+        mic.received += fresh.len() / 2;
+        let samples = fresh.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+        let _ = mic.sound.send(samples);
+        Ok(())
+    }
+
+    /// The microphone is off. The last words are transcribed and the recording becomes an ordinary one.
+    pub fn stop_mic(&self, id: &str) -> bool {
+        lock(&self.mic).take_if(|m| m.id == id).is_some()
+    }
+
+    fn listen(&self, job: &Arc<Job>, offset: f32, sound: &Receiver<Vec<f32>>) {
+        let _awake = KeepAwake::new();
+        let (id, lang_mode, done, peaks) = {
+            let rec = lock(&job.rec);
+            (rec.id.clone(), rec.lang_mode.clone(), rec.paragraphs.clone(), rec.peaks.clone())
+        };
+        let engine = self.engine.wait().as_ref().map_err(Clone::clone).and_then(|e| e.for_live(&lang_mode));
+        let outcome = match engine {
+            Err(e) => Err(AsrJobFailure::Failed(e)),
+            Ok(engine) => {
+                let spec = LiveSpec { langs: fixed_languages(&lang_mode), done: &done, offset, peaks: &peaks };
+                let observer = Observer { mgr: self, job, started: Instant::now(), spent_before: 0.0 };
+                catch_unwind(AssertUnwindSafe(|| listen(&engine, &spec, sound, &observer)))
+                    .unwrap_or_else(|_| Err(AsrJobFailure::Failed("Internal recognition error".to_string())))
+            }
+        };
+        if self.closing.load(Ordering::SeqCst) {
+            return;
+        }
+        // The page may have disappeared without a word.
+        self.stop_mic(&id);
+
+        let empty = {
+            let mut rec = lock(&job.rec);
+            rec.status = "done".to_string();
+            match outcome {
+                Ok(res) => {
+                    rec.lang = res.lang;
+                    rec.duration_secs = Some(res.total);
+                    rec.processed_secs = res.total;
+                    rec.peaks = res.peaks;
+                }
+                Err(AsrJobFailure::Cancelled) => {}
+                Err(AsrJobFailure::Failed(msg)) => {
+                    rec.status = "error".to_string();
+                    rec.error = Some(msg);
+                }
+            }
+            rec.status == "done" && rec.word_count == 0 && rec.duration_secs.unwrap_or(0.0) < ACCIDENTAL
+        };
+        if empty {
+            let _ = self.delete(&id);
+        } else {
+            self.finish(job, &id);
+            let rec = lock(&job.rec);
+            let progress = Progress {
+                processed_secs: rec.processed_secs,
+                total_secs: rec.duration_secs,
+                peaks: Some(rec.peaks.clone()),
+                ..Default::default()
+            };
+            self.publish("progress", progress_json(&id, &progress));
+        }
+    }
+
     // --- Work ---
 
     fn work(self: Arc<Self>) {
-        let loaded = catch_unwind(AssertUnwindSafe(|| AsrEngine::load(&self.cfg)))
+        let loaded = catch_unwind(AssertUnwindSafe(|| Engines::load(&self.cfg)))
             .unwrap_or_else(|_| Err("Could not load the recognition model".to_string()));
         let engine = self.engine.get_or_init(|| loaded);
         self.publish("engine", engine_json(self.engine_state()));
@@ -375,7 +616,7 @@ impl JobManager {
         }
     }
 
-    fn run(&self, engine: &Result<AsrEngine, String>, job: &Arc<Job>, id: &str) {
+    fn run(&self, engines: &Result<Engines, String>, job: &Arc<Job>, id: &str) {
         let start = {
             let mut rec = lock(&job.rec);
             if rec.status != "queued" || job.stop.load(Ordering::SeqCst) {
@@ -394,8 +635,9 @@ impl JobManager {
             started: Instant::now(),
             spent_before: start.processing_secs,
         };
+        let engine = engines.as_ref().map_err(Clone::clone).and_then(|e| e.for_files(&start.lang_mode));
         let outcome = match engine {
-            Err(e) => Err(AsrJobFailure::Failed(e.clone())),
+            Err(e) => Err(AsrJobFailure::Failed(e)),
             Ok(engine) => {
                 let spec = JobSpec {
                     source: Path::new(&start.source_path),
@@ -404,7 +646,7 @@ impl JobManager {
                     resume_secs: start.processed_secs,
                     peaks: &start.peaks,
                 };
-                catch_unwind(AssertUnwindSafe(|| run_transcription_job(&self.cfg, engine, &spec, &observer)))
+                catch_unwind(AssertUnwindSafe(|| run_transcription_job(&self.cfg, &engine, &spec, &observer)))
                     .unwrap_or_else(|_| Err(AsrJobFailure::Failed("Internal recognition error".to_string())))
             }
         };
@@ -509,7 +751,7 @@ impl TranscriptionObserver for Observer<'_> {
     fn set_ffmpeg_kill(&self, handle: Option<PcmKillHandle>) {
         *lock(&self.job.kill) = handle;
         // It may have been stopped just before this.
-        if self.is_cancelled() {
+        if self.job.stop.load(Ordering::SeqCst) {
             self.job.halt();
         }
     }
@@ -547,6 +789,36 @@ impl TranscriptionObserver for Observer<'_> {
             self.mgr.publish("progress", progress_json(&rec.id, progress));
         }
         self.notify(progress);
+    }
+}
+
+impl LiveObserver for Observer<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.job.stop.load(Ordering::SeqCst)
+    }
+
+    fn on_text(&self, words: &[NewWordDelta], settled: f32, total: f32) {
+        let progress = Progress { processed_secs: settled, total_secs: Some(total), ..Default::default() };
+        {
+            let mut rec = lock(&self.job.rec);
+            let json = chunk_json(&rec, words, &progress);
+            append_words(&mut rec, words);
+            rec.processed_secs = settled;
+            rec.duration_secs = Some(total);
+            self.mgr.publish("chunk", json);
+        }
+        if lock(&self.job.saving).elapsed() >= SAVE_EVERY && !self.mgr.closing.load(Ordering::SeqCst) {
+            self.mgr.save(self.job);
+        }
+    }
+
+    fn on_partial(&self, words: &[NewWordDelta], total: f32) {
+        let mut json = String::from("{\"id\":");
+        write_escaped_string(&lock(&self.job.rec).id, &mut json);
+        let _ = write!(json, ",\"total_secs\":{}", round3(total));
+        write_runs(&mut json, words);
+        json.push('}');
+        self.mgr.publish("partial", json);
     }
 }
 
@@ -595,12 +867,18 @@ fn progress_json(id: &str, progress: &Progress) -> String {
 }
 
 /// New words. `base` is how many words there were before them: the interface uses it to spot a repeat or a gap.
-/// Every run holds the words of one paragraph `p` in the same compact form as the whole transcript.
 fn chunk_json(rec: &HistoryRecord, new_words: &[NewWordDelta], progress: &Progress) -> String {
     let mut out = String::from("{\"id\":");
     write_escaped_string(&rec.id, &mut out);
     let _ = write!(out, ",\"base\":{}", rec.word_count);
     write_progress_fields(&mut out, progress);
+    write_runs(&mut out, new_words);
+    out.push('}');
+    out
+}
+
+/// Every run holds the words of one paragraph `p` in the same compact form as the whole transcript.
+fn write_runs(out: &mut String, new_words: &[NewWordDelta]) {
     out.push_str(",\"runs\":[");
     for (i, run) in new_words.chunk_by(|a, b| a.para_idx == b.para_idx).enumerate() {
         let last = &run[run.len() - 1];
@@ -615,8 +893,7 @@ fn chunk_json(rec: &HistoryRecord, new_words: &[NewWordDelta], progress: &Progre
         part.write_compact(&mut body);
         out.push_str(&body[1..]);
     }
-    out.push_str("]}");
-    out
+    out.push(']');
 }
 
 pub fn engine_json(state: Option<Result<(), &str>>) -> String {

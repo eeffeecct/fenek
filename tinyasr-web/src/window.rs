@@ -12,11 +12,10 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::run_return::EventLoopExtRunReturn;
 use tao::platform::windows::{IconExtWindows, WindowExtWindows};
 use tao::window::{Fullscreen, Icon, ProgressBarState, ProgressState, UserAttentionType, Window, WindowBuilder};
-use wry::{DragDropEvent, NewWindowResponse, WebContext, WebViewBuilder};
+use wry::{DragDropEvent, NewWindowResponse, PermissionKind, PermissionResponse, WebContext, WebViewBuilder};
 
 use crate::jobs::{JobManager, Notice};
 use crate::json::{JsonValue, escape_json, parse_json};
-use crate::lang::tr;
 use crate::platform;
 use crate::server::Server;
 
@@ -44,7 +43,7 @@ pub fn run(server: &Arc<Server>, jobs: Arc<JobManager>, data_dir: &Path) -> Resu
     let placement = Placement::load(&state_file);
 
     let mut builder = WindowBuilder::new()
-        .with_title(tr("Fenek", "Фенек"))
+        .with_title("TinyASR Tool")
         .with_visible(false)
         .with_min_inner_size(LogicalSize::new(MIN_SIZE.0, MIN_SIZE.1))
         .with_inner_size(LogicalSize::new(DEFAULT_SIZE.0, DEFAULT_SIZE.1));
@@ -83,6 +82,11 @@ pub fn run(server: &Arc<Server>, jobs: Arc<JobManager>, data_dir: &Path) -> Resu
         .with_drag_drop_handler(move |event| forward_drag(&drop, event))
         .with_navigation_handler(move |url| url.starts_with(&origin))
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+        // Only our own page can be open here, and it turns the microphone on only when the button is pressed.
+        .with_permission_handler(|kind| match kind {
+            PermissionKind::Microphone => PermissionResponse::Allow,
+            _ => PermissionResponse::Default,
+        })
         .build(&window)
         .map_err(|e| format!("Could not open WebView2: {e}"))?;
 
@@ -168,7 +172,7 @@ pub fn run(server: &Arc<Server>, jobs: Arc<JobManager>, data_dir: &Path) -> Resu
                 placement.save(&state_file);
                 window.set_visible(false);
                 // The page may have postponed deleting a recording: let it finish.
-                let _ = webview.evaluate_script("window.fenek && window.fenek.closing()");
+                let _ = webview.evaluate_script("window.tool && window.tool.closing()");
                 jobs.shutdown();
                 closing = true;
                 *flow = ControlFlow::WaitUntil(Instant::now() + CLOSE_WAIT);
@@ -192,7 +196,7 @@ fn handle_page_message(window: &Window, msg: &str) -> bool {
                 platform::paint_title_bar(window.hwnd(), dark, caption, ink);
             }
         }
-        Some("title") => window.set_title(text("text").unwrap_or("Fenek")),
+        Some("title") => window.set_title(text("text").unwrap_or("TinyASR Tool")),
         Some("fullscreen") => {
             let on = json.get("on").and_then(JsonValue::as_bool).unwrap_or(false);
             window.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
@@ -209,7 +213,7 @@ fn forward_drag(proxy: &EventLoopProxy<UiEvent>, event: DragDropEvent) -> bool {
         DragDropEvent::Drop { paths, .. } => format!("dropPaths([{}])", path_list(&paths)),
         _ => return true,
     };
-    let _ = proxy.send_event(UiEvent::Script(format!("window.fenek && window.fenek.{call}")));
+    let _ = proxy.send_event(UiEvent::Script(format!("window.tool && window.tool.{call}")));
     true
 }
 

@@ -165,6 +165,8 @@ pub struct HistorySummary {
     pub error: Option<String>,
     /// How many times work was continued automatically after closing the program without reaching the end.
     pub auto_resumes: u32,
+    /// How many times the text was corrected by hand.
+    pub edits: usize,
     pub preview: String,
     pub word_count: usize,
     pub para_count: usize,
@@ -176,7 +178,7 @@ impl HistorySummary {
     }
 
     pub fn is_active(&self) -> bool {
-        matches!(self.status.as_str(), "queued" | "processing")
+        matches!(self.status.as_str(), "queued" | "processing" | "recording")
     }
 
     /// Fields without the braces. `source_exists` depends on the disk, so it is not written to the file.
@@ -210,12 +212,13 @@ impl HistorySummary {
         let _ = write!(
             out,
             ",\"lang_prob\":{},\"duration_secs\":{dur},\"total_secs\":{dur},\"processed_secs\":{},\
-             \"processing_secs\":{},\"speed_x\":{},\"auto_resumes\":{},\"word_count\":{},\"para_count\":{}",
+             \"processing_secs\":{},\"speed_x\":{},\"auto_resumes\":{},\"edits\":{},\"word_count\":{},\"para_count\":{}",
             opt(self.lang_prob),
             round3(self.processed_secs),
             round3(self.processing_secs),
             opt(self.speed_x),
             self.auto_resumes,
+            self.edits,
             self.word_count,
             self.para_count,
             dur = opt(self.duration_secs),
@@ -252,6 +255,7 @@ impl HistorySummary {
             status: text("status").unwrap_or_else(|| "done".to_string()),
             error: text("error"),
             auto_resumes: count("auto_resumes") as u32,
+            edits: count("edits"),
             preview: text("preview").unwrap_or_default(),
             word_count: count("word_count"),
             para_count: count("para_count"),
@@ -582,8 +586,8 @@ impl Storage {
             }
         }
 
-        // Only delete uploaded media inside data/media/, never user local files.
-        if removed.source_kind == "uploaded" && !removed.source_path.is_empty() {
+        // Only our own files inside data/media/ are deleted, never the person's.
+        if matches!(removed.source_kind.as_str(), "uploaded" | "mic") && !removed.source_path.is_empty() {
             let src = normalize_path(Path::new(&removed.source_path));
             if src.starts_with(&self.media_dir) {
                 let _ = remove_if_exists(&src);
@@ -813,7 +817,7 @@ mod tests {
 
     fn temp_data_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "fenek_storage_test_{}_{}",
+            "tinyasr_tool_storage_test_{}_{}",
             tag,
             std::process::id()
         ));

@@ -477,18 +477,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
-name = "fenek"
-version = "1.0.0"
-dependencies = [
- "rfd",
- "tao",
- "tinyasr",
- "windows-sys 0.101.0",
- "winresource",
- "wry",
-]
-
-[[package]]
 name = "field-offset"
 version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2052,6 +2040,18 @@ dependencies = [
 [[package]]
 name = "tinyasr"
 version = "0.1.0"
+
+[[package]]
+name = "tinyasr-tool"
+version = "1.0.0"
+dependencies = [
+ "rfd",
+ "tao",
+ "tinyasr",
+ "windows-sys 0.101.0",
+ "winresource",
+ "wry",
+]
 
 [[package]]
 name = "tinystr"

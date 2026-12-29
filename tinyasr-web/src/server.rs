@@ -18,7 +18,9 @@ use crate::http::{
 use crate::jobs::{JobError, JobManager, engine_json};
 use crate::json::{JsonValue, escape_json, parse_json};
 use crate::lang::{self, tr};
+use crate::languages;
 use crate::media::{MediaCache, mime_type_for_path, serve_file_with_range};
+use crate::notes::{self, NoteTaker};
 use crate::platform::{self, DialogBusy, MEDIA_EXTENSIONS};
 use crate::search::SearchIndex;
 use crate::storage::{HistoryRecord, Storage, StorageError, sanitize_filename};
@@ -32,6 +34,9 @@ const ASSETS: &[(&str, &str, &str)] = &[
     ("styles.css", "text/css; charset=utf-8", include_str!("../web/styles.css")),
     ("app.js", JS, include_str!("../web/app.js")),
     ("lang.js", JS, include_str!("../web/lang.js")),
+    ("mic.js", JS, include_str!("../web/mic.js")),
+    ("mic-worklet.js", JS, include_str!("../web/mic-worklet.js")),
+    ("notes.js", JS, include_str!("../web/notes.js")),
     ("player.js", JS, include_str!("../web/player.js")),
     ("sidebar.js", JS, include_str!("../web/sidebar.js")),
     ("theme.js", JS, include_str!("../web/theme.js")),
@@ -41,6 +46,8 @@ const ASSETS: &[(&str, &str, &str)] = &[
 ];
 const JS: &str = "text/javascript; charset=utf-8";
 const MAX_JSON_BODY_BYTES: usize = 1024 * 1024;
+/// Two minutes of sound from the microphone: that much can pile up only if the computer froze.
+const MAX_SOUND_BYTES: usize = 120 * 32_000;
 /// No more than this many files are taken from one folder.
 const MAX_FOLDER_FILES: usize = 500;
 
@@ -52,6 +59,7 @@ pub struct Server {
     port: u16,
     storage: Arc<Storage>,
     jobs: Arc<JobManager>,
+    notes: Arc<NoteTaker>,
     media: MediaCache,
     search: SearchIndex,
     show_window: OnceLock<ShowWindow>,
@@ -59,11 +67,13 @@ pub struct Server {
 
 impl Server {
     pub fn new(cfg: Config, port: u16, storage: Arc<Storage>, jobs: Arc<JobManager>) -> Arc<Self> {
+        let notes = NoteTaker::start(Arc::clone(&jobs), storage.data_dir(), cfg.llm_dir());
         Arc::new(Self {
             cfg,
             port,
             storage,
             jobs,
+            notes,
             media: MediaCache::default(),
             search: SearchIndex::default(),
             show_window: OnceLock::new(),
@@ -166,6 +176,15 @@ impl Server {
             },
             ("GET", [name]) => self.asset(name, head),
             ("POST", ["api", "jobs"]) => self.upload(&mut stream, &mut leftover, &req),
+            ("POST", ["api", "mic", id, "sound"]) => {
+                match read_body_bytes(&mut stream, &mut leftover, req.content_length, MAX_SOUND_BYTES) {
+                    Ok(pcm) => {
+                        let at = req.query_param("at").and_then(|n| n.parse().ok()).unwrap_or(0);
+                        self.jobs.mic_sound(id, at, &pcm).map_or_else(|e| job_error(&e), |()| ok())
+                    }
+                    Err(e) => json_error(400, "bad_body", &e.to_string()),
+                }
+            }
             ("GET" | "DELETE", _) => self.route(method, &segments, &req, &JsonValue::Null),
             _ => match read_json(&mut stream, &mut leftover, &req) {
                 Ok(body) => self.route(method, &segments, &req, &body),
@@ -223,6 +242,35 @@ impl Server {
                 Ok(lang) => job_response(self.jobs.restart(id, lang)),
                 Err(e) => json_error(400, "invalid_lang", &e),
             },
+            ("GET", ["api", "languages"]) => Response::json(200, languages::to_json(&self.cfg.models_dir)),
+            ("POST", ["api", "mic"]) => match validate_lang_mode(text("lang").unwrap_or("auto")) {
+                Ok(lang) => job_response(self.jobs.start_mic(text("id"), text("title").unwrap_or("Recording"), lang)),
+                Err(e) => json_error(400, "invalid_lang", &e),
+            },
+            ("POST", ["api", "mic", id, "stop"]) => {
+                if self.jobs.stop_mic(id) { ok() } else { not_found(id) }
+            }
+            ("POST", ["api", "history", id, "edit"]) => {
+                let index = body.get("p").and_then(JsonValue::as_u64);
+                let (Some(index), Some(was), Some(new)) = (index, text("was"), text("text")) else {
+                    return json_error(400, "invalid_input", "A paragraph, its text and the new text are required");
+                };
+                match self.jobs.edit(id, index as usize, was, new) {
+                    Ok((meta, para)) => {
+                        let mut out = format!("{{\"item\":{},\"para\":", meta.to_json());
+                        match para {
+                            Some(p) => p.write_compact(&mut out),
+                            None => out.push_str("null"),
+                        }
+                        out.push('}');
+                        Response::json(200, out)
+                    }
+                    Err(e) => job_error(&e),
+                }
+            }
+            ("POST", ["api", "history", id, "undo"]) => {
+                self.jobs.undo_edit(id).map_or_else(|e| job_error(&e), |meta| Response::json(200, meta.to_json()))
+            }
             ("GET", ["api", "history", id]) => match self.jobs.get_record(id) {
                 Some(rec) if req.query_param("compact") == Some("1") => Response::json(200, rec.to_compact_json()),
                 Some(rec) => Response::json(200, rec.to_api_json()),
@@ -239,9 +287,23 @@ impl Server {
                 }
             }
             ("DELETE", ["api", "history", id]) => match self.jobs.delete(id) {
-                Ok(()) => ok(),
+                Ok(()) => {
+                    self.notes.forget(id);
+                    ok()
+                }
                 Err(e) => storage_error(&e),
             },
+            ("GET", ["api", "notes", id]) => {
+                self.notes.to_json(id).map_or_else(|| not_found(id), |state| Response::json(200, state))
+            }
+            ("POST", ["api", "notes", id]) => {
+                let again = body.get("again").and_then(JsonValue::as_bool).unwrap_or(false);
+                self.notes.make(id, lang::current(), again).map_or_else(|e| job_error(&e), |state| Response::json(202, state))
+            }
+            ("POST", ["api", "notes", id, "stop"]) => {
+                self.notes.stop(id);
+                ok()
+            }
             ("GET", ["api", "history", id, "export"]) => self.export(id, req.query_param("format").unwrap_or("txt")),
             ("POST", ["api", "history", id, "save"]) => self.save_as(id, text("format").unwrap_or("txt")),
             ("POST", ["api", "history", id, "reveal"]) => match self.jobs.summary(id) {
@@ -355,7 +417,7 @@ impl Server {
 
     fn export(&self, id: &str, format: &str) -> Response {
         let Some(rec) = self.jobs.get_record(id) else { return not_found(id) };
-        let Some(file) = ExportFile::build(&rec, format) else { return unknown_format() };
+        let Some(file) = self.file_for(&rec, format) else { return unknown_format() };
         Response::bytes(200, file.mime, file.content.into_bytes())
             .with_header("Cache-Control", "no-store")
             .with_content_disposition_attachment(&file.name)
@@ -363,7 +425,7 @@ impl Server {
 
     fn save_as(&self, id: &str, format: &str) -> Response {
         let Some(rec) = self.jobs.get_record(id) else { return not_found(id) };
-        let Some(file) = ExportFile::build(&rec, format) else { return unknown_format() };
+        let Some(file) = self.file_for(&rec, format) else { return unknown_format() };
         match platform::pick_save_path(&file.name, file.kind, file.ext) {
             Err(DialogBusy) => dialog_busy(),
             Ok(None) => Response::json(200, "{\"path\":null}"),
@@ -372,6 +434,20 @@ impl Server {
                 Err(e) => json_error(500, "save_failed", &format!("Could not save the file: {e}")),
             },
         }
+    }
+
+    fn file_for(&self, rec: &HistoryRecord, format: &str) -> Option<ExportFile> {
+        if format != "notes" {
+            return ExportFile::build(rec, format);
+        }
+        let title = ExportFile::stem(&rec.title);
+        Some(ExportFile {
+            name: format!("{title}{}.md", tr(" - notes", " - конспект")),
+            mime: "text/markdown; charset=utf-8",
+            kind: "Markdown",
+            ext: "md",
+            content: notes::to_markdown(&title, &self.notes.get(&rec.id)?),
+        })
     }
 
     fn media_path(&self, id: &str, compat: bool) -> Result<PathBuf, Response> {
@@ -416,13 +492,17 @@ impl ExportFile {
             "vtt" => (export::to_vtt(rec), "vtt", tr("WebVTT subtitles", "Субтитры WebVTT"), "text/vtt; charset=utf-8"),
             _ => return None,
         };
-        let title = sanitize_filename(&rec.title);
+        Some(Self { name: format!("{}.{ext}", Self::stem(&rec.title)), mime, kind, ext, content })
+    }
+
+    /// The title without the extension of the source file, fit for a file name.
+    fn stem(title: &str) -> String {
+        let title = sanitize_filename(title);
         // In "Lecture 1. Introduction" the dot belongs to the title, it is not a file extension.
-        let stem = match title.rsplit_once('.') {
-            Some((stem, e)) if MEDIA_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()) => stem,
-            _ => title.as_str(),
-        };
-        Some(Self { name: format!("{stem}.{ext}"), mime, kind, ext, content })
+        match title.rsplit_once('.') {
+            Some((stem, e)) if MEDIA_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()) => stem.to_string(),
+            _ => title,
+        }
     }
 }
 
@@ -510,7 +590,7 @@ fn dialog_busy() -> Response {
 }
 
 fn unknown_format() -> Response {
-    json_error(400, "invalid_format", "Unknown format: expected txt, timed, srt or vtt")
+    json_error(400, "invalid_format", "Unknown format: expected txt, timed, srt, vtt or notes")
 }
 
 fn storage_error(e: &StorageError) -> Response {
@@ -529,7 +609,13 @@ fn storage_error(e: &StorageError) -> Response {
 fn job_response(res: Result<crate::storage::HistorySummary, JobError>) -> Response {
     match res {
         Ok(meta) => Response::json(202, meta.to_json()),
-        Err(JobError::Busy) => json_error(409, "busy", "The recording is still being transcribed"),
-        Err(JobError::Storage(e)) => storage_error(&e),
+        Err(e) => job_error(&e),
+    }
+}
+
+fn job_error(e: &JobError) -> Response {
+    match e {
+        JobError::Busy => json_error(409, "busy", "The recording is still being transcribed"),
+        JobError::Storage(e) => storage_error(e),
     }
 }

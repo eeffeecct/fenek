@@ -1,13 +1,13 @@
 @echo off
-rem Starts Fenek. The first run downloads the model and builds the program.
+rem Starts TinyASR Tool. The first run downloads the model and builds the program.
 rem --rebuild builds it again. All other arguments, such as a path to a file, go to the program.
 setlocal EnableExtensions
 chcp 65001 >nul
-title Fenek
+title TinyASR Tool
 
 set "ROOT=%~dp0"
 if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
-set "EXE=%ROOT%\tinyasr-web\target\release\fenek.exe"
+set "EXE=%ROOT%\tinyasr-web\target\release\tinyasr-tool.exe"
 set "MANIFEST=%ROOT%\tinyasr-web\Cargo.toml"
 
 set "REBUILD=0"
@@ -57,6 +57,6 @@ exit /b 1
 
 :err_build
 echo.
-echo The build failed, see the reason above. If Fenek is open now, close it and try again.
+echo The build failed, see the reason above. If TinyASR Tool is open now, close it and try again.
 pause
 exit /b 1

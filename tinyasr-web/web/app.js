@@ -1,17 +1,17 @@
-import { $, NO_SOUND, api, clock, el, failure, icon, isActive, nameOf, partOf, ring, setRing, span, store } from '/util.js';
+import { $, NO_SOUND, api, clock, el, failure, fold, icon, isActive, langName, nameOf, partOf, ring, setIcon, setRing, span, store } from '/util.js';
 import { count, explain, lang, t, translatePage } from '/lang.js';
 import { choice, dialog, fail, isMenuOpen, menu, toast } from '/ui.js';
 import { Transcript } from '/transcript.js';
 import { Player } from '/player.js';
+import { Mic } from '/mic.js';
+import { Notes } from '/notes.js';
 import { Sidebar } from '/sidebar.js';
 
 const LANG_MODES = [
   ['auto', t('Detect automatically'), t('For each phrase separately, languages can alternate')],
   ['ru', t('Russian')],
   ['en', t('English')],
-  ['uk', t('Ukrainian')],
 ];
-const LANG_NAMES = Object.fromEntries(LANG_MODES.slice(1).map(([code, name]) => [code, lang === 'ru' ? name.toLowerCase() : name]));
 const inWindow = !!window.ipc;
 translatePage();
 
@@ -31,21 +31,55 @@ const transcript = new Transcript({
     transcript.setFollow(true);
     player.seek(secs, true);
   },
-  onMenu(e, para, secs) {
+  onMenu(e, para, secs, caret) {
     const picked = getSelection().toString();
     menu(e, [
+      !isActive(recs.get(current)) && { icon: 'edit', text: t('Correct the text'), run: () => transcript.edit(para, caret) },
       picked && { icon: 'copy', text: t('Copy selection'), run: () => copy(picked, t('Copied')) },
       { icon: 'copy', text: t('Copy paragraph'), run: () => copy(para.node.data, t('Paragraph copied')) },
       { icon: 'play', text: t('Play from {0}', clock(secs)), run: () => transcript.onSeek(secs) },
       { icon: 'clock', text: t('Copy time'), run: () => copy(clock(secs), t('Time copied')) },
     ]);
   },
+  onEdit: (para, text) => (saving = correct(para, text)),
+});
+/** The last correction being saved. */
+let saving = null;
+const notes = new Notes({
+  onSeek: (secs) => transcript.onSeek(secs),
+  onShow(secs) {
+    showTab('text');
+    transcript.setFollow(false);
+    transcript.goTo(secs);
+  },
+  onMenu(e, text, secs) {
+    const picked = getSelection().toString();
+    menu(e, [
+      picked && { icon: 'copy', text: t('Copy selection'), run: () => copy(picked, t('Copied')) },
+      { icon: 'copy', text: t('Copy paragraph'), run: () => copy(text, t('Paragraph copied')) },
+      ...(secs == null ? [] : [
+        { icon: 'play', text: t('Play from {0}', clock(secs)), run: () => transcript.onSeek(secs) },
+        { icon: 'text', text: t('Show in the text'), run: () => notes.onShow(secs) },
+      ]),
+    ]);
+  },
+  onChange: () => showRoom(),
+  onError: fail,
 });
 const player = new Player({
-  onTime: (secs, jumped) => transcript.markTime(secs, jumped),
+  onTime(secs, jumped) {
+    transcript.markTime(secs, jumped);
+    notes.mark(secs);
+  },
   onState(on) {
     transcript.playing = on;
     transcript.refreshDown();
+  },
+});
+const mic = new Mic({
+  onLost(e) {
+    fail(e);
+    finishRecording();
   },
 });
 const sidebar = new Sidebar({ recs, onOpen: open, onMenu: (e, rec) => menu(e, recordMenu(rec)) });
@@ -65,13 +99,16 @@ async function open(id, { query, near } = {}) {
 
 async function load(id) {
   const turn = ++opening;
+  transcript.editing?.finish(true);
+  if (current !== id) tab = 'text';
   current = id;
   document.body.dataset.view = 'room';
   early = [];
   store.set('last', id);
   sidebar.select(id);
   transcript.clear();
-  player.open(recs.get(id));
+  notes.open(recs.get(id));
+  openPlayer(recs.get(id));
   showRoom();
   try {
     const full = await api(`history/${id}?compact=1`);
@@ -91,14 +128,22 @@ async function load(id) {
   }
 }
 
+/** While the sound is still being recorded there is nothing to play. */
+function openPlayer(rec) {
+  if (rec.status === 'recording') player.close();
+  else player.open(rec);
+}
+
 function leave() {
   opening++;
+  transcript.editing?.finish(true);
   current = null;
   early = null;
   store.set('last', null);
   player.close();
   closeSearch();
   transcript.clear();
+  notes.clear();
   sidebar.select(null);
   document.body.dataset.view = 'list';
   showRoom();
@@ -121,11 +166,22 @@ function addChunk(ev) {
 }
 
 function describe(rec) {
+  if (rec.status === 'recording') return finishing === rec.id ? t('writing down the last words…') : t('recording, text appears as you speak');
   if (rec.status === 'queued') return t('in queue');
   if (rec.status === 'processing') return transcript.words ? t('transcribing, text appears as it is ready') : t('listening to the beginning…');
   if (rec.status === 'error' && !rec.word_count) return t('not transcribed');
-  const langs = rec.lang.split('+').map((l) => LANG_NAMES[l]).filter(Boolean).join(t(' and '));
+  const langs = rec.lang.split('+').filter(Boolean).map((l) => (lang === 'ru' ? langName(l).toLowerCase() : langName(l))).join(t(' and '));
   return [rec.total_secs && span(rec.total_secs), rec.word_count ? count(rec.word_count, 'word') : t('no speech found'), rec.word_count && langs].filter(Boolean).join(', ');
+}
+
+/** What is shown: 'text' or 'notes'. */
+let tab = 'text';
+
+function showTab(name) {
+  transcript.editing?.finish(true);
+  if (name === 'notes') closeSearch();
+  tab = name;
+  showRoom();
 }
 
 /** The strip under the title: progress or what went wrong, and one action. */
@@ -133,11 +189,13 @@ function noteFor(rec) {
   const part = partOf(rec);
   const at = clock(rec.processed_secs);
   switch (rec.status) {
+    case 'recording':
+      return null;
     case 'queued':
       return { ring: null, title: t('In queue'), sub: t('Starts after the previous recording is done'), button: t('Remove from queue'), run: () => stop(rec) };
     case 'processing': {
       const left = rec.speed_x > 0 && rec.total_secs ? (rec.total_secs - rec.processed_secs) / rec.speed_x : null;
-      const eta = left == null || rec.processed_secs / rec.speed_x < 6 ? '' : left < 50 ? t(', less than a minute left') : t(', about {0} left', span(left));
+      const eta = left == null || rec.processed_secs / rec.speed_x < 6 ? '' : left < 60 ? t(', less than a minute left') : t(', about {0} left', span(left));
       return {
         ring: part, title: part == null ? t('Transcribing') : t('Transcribing, {0}%', Math.floor(part * 100)),
         sub: rec.total_secs ? t('{0} of {1}', at, clock(rec.total_secs)) + eta : at, button: t('Stop'), run: () => stop(rec),
@@ -169,7 +227,18 @@ function showRoom() {
   $('title').title = rec.source_path;
   $('subtitle').textContent = describe(rec);
 
-  const note = noteFor(rec);
+  const ready = !isActive(rec) && rec.word_count > 0;
+  if (!ready) tab = 'text';
+  const onNotes = tab === 'notes';
+  $('tabs').hidden = !ready;
+  $('textTab').setAttribute('aria-selected', !onNotes);
+  $('notesTab').setAttribute('aria-selected', onNotes);
+  $('notesTab').textContent = notes.state?.state === 'working' ? t('Notes {0}%', Math.floor(notes.state.ready * 100)) : t('Notes');
+  $('feed').hidden = onNotes;
+  $('notes').hidden = !onNotes;
+  transcript.refreshDown();
+
+  const note = (onNotes && notes.strip()) || noteFor(rec);
   $('note').hidden = !note;
   if (note) {
     $('note').classList.toggle('bad', !!note.bad);
@@ -188,7 +257,7 @@ function showRoom() {
   }
 
   if (!early) {
-    transcript.setLive(rec.status === 'processing');
+    transcript.setLive(['processing', 'recording'].includes(rec.status), rec.status === 'processing');
     const none = $('feed').querySelector('.feed-none');
     const empty = rec.status === 'done' && !transcript.words;
     if (empty && !none) {
@@ -197,6 +266,12 @@ function showRoom() {
       $('feed').append(box);
     } else if (!empty) none?.remove();
   }
+  $('feed').classList.toggle('locked', isActive(rec));
+  const recording = rec.status === 'recording';
+  $('deck').hidden = recording;
+  $('recDeck').hidden = !recording;
+  $('recStop').disabled = finishing === rec.id;
+  $('moreMic').hidden = !(rec.source_kind === 'mic' && rec.source_exists && !isActive(rec));
   for (const id of ['searchBtn', 'copyBtn', 'saveBtn']) $(id).disabled = !rec.word_count && !transcript.words;
 }
 
@@ -204,7 +279,7 @@ let shownTitle = '';
 function showTitle() {
   const busy = [...recs.values()].find((r) => r.status === 'processing');
   const part = busy && partOf(busy);
-  const text = busy ? `${part == null ? '' : t('{0}%', Math.floor(part * 100)) + ' – '}${nameOf(busy)} – ${t('Fenek')}` : t('Fenek');
+  const text = busy ? `${part == null ? '' : t('{0}%', Math.floor(part * 100)) + ' – '}${nameOf(busy)} – TinyASR Tool` : 'TinyASR Tool';
   if (text === shownTitle) return;
   shownTitle = text;
   document.title = text;
@@ -221,7 +296,10 @@ async function copy(text, done) {
     toast(t('Could not copy: no access to the clipboard'));
   }
 }
-const copyAll = () => transcript.words && copy(transcript.text(), t('Full text copied'));
+const copyAll = () => {
+  if (tab === 'notes') return notes.sections.length && copy(notes.text(), t('Notes copied'));
+  return transcript.words && copy(transcript.text(), t('Full text copied'));
+};
 
 const act = (path, body) => api(path, 'POST', body).then(put).catch(fail);
 const stop = (rec) => api(`jobs/${rec.id}/cancel`, 'POST').catch(fail);
@@ -241,8 +319,73 @@ async function again(rec, lang) {
 }
 
 function askAgain(rec) {
-  const pick = choice(LANG_MODES, rec.lang_mode === 'mixed' ? 'auto' : rec.lang_mode);
-  dialog({ title: t('Transcribe again'), body: [pick], okText: t('Transcribe'), ok: () => void again(rec, pick.value) });
+  const pick = speechChoice(rec.lang_mode);
+  const lost = rec.edits > 0 ? [el('p', 'warn', t('Your corrections in this text will be replaced'))] : [];
+  dialog({ title: t('Transcribe again'), body: [...lost, pick], okText: t('Transcribe'), ok: () => void again(rec, pick.value) });
+}
+
+/** Languages to choose from, with the picked one in `.value`. The last used of the other languages stays in the list. */
+function speechChoice(value, onPick) {
+  const box = el('div');
+  const show = (picked) => {
+    const other = LANG_MODES.some(([mode]) => mode === picked) ? store.get('otherLang', null) : picked;
+    const list = choice(other ? [...LANG_MODES, [other, langName(other)]] : LANG_MODES, picked, '', (v) => {
+      box.value = v;
+      onPick?.(v);
+    });
+    const more = el('button', 'pick other', t('Another language…'));
+    more.type = 'button';
+    more.onclick = () => pickLanguage((v) => {
+      store.set('otherLang', v);
+      show(v);
+      box.querySelector('[aria-checked="true"]').focus();
+      onPick?.(v);
+    });
+    box.value = picked;
+    box.replaceChildren(list, more);
+  };
+  show(value === 'mixed' ? 'auto' : value);
+  return box;
+}
+
+async function pickLanguage(onPick) {
+  let items;
+  try {
+    ({ items } = await api('languages'));
+  } catch (e) {
+    return fail(e);
+  }
+  const english = new Intl.DisplayNames(['en'], { type: 'language' });
+  const rows = items.filter(({ code }) => !LANG_MODES.some(([mode]) => mode === code)).map(({ code, ready }) => {
+    const row = el('button', '', langName(code));
+    row.type = 'button';
+    if (!ready) row.append(el('small', '', t('will be downloaded, 35 MB')));
+    row.onclick = () => {
+      box.close();
+      onPick(code);
+    };
+    return { row, name: langName(code), key: fold(`${langName(code)} ${english.of(code)} ${code}`) };
+  });
+  rows.sort((a, b) => a.name.localeCompare(b.name, lang));
+
+  const input = el('input', 'line-in');
+  input.placeholder = t('Search');
+  input.setAttribute('aria-label', t('Language'));
+  const list = el('div', 'langs');
+  const show = () => {
+    const query = fold(input.value.trim());
+    const fit = rows.filter((r) => r.key.includes(query));
+    list.replaceChildren(...(fit.length ? fit.map((r) => r.row) : [el('p', '', t('There is no such language'))]));
+  };
+  input.oninput = show;
+  input.onkeydown = (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    if (input.value.trim()) list.querySelector('button')?.click();
+  };
+  show();
+  const box = dialog({ title: t('Language of speech'), body: [input, list], closeText: t('Cancel') });
+  input.focus();
 }
 
 function askName(rec) {
@@ -263,6 +406,85 @@ function askName(rec) {
   input.select();
 }
 
+// --- Corrections ---
+
+async function correct(para, text) {
+  const id = current;
+  try {
+    const res = await api(`history/${id}/edit`, 'POST', { p: para.i, was: para.node.data, text });
+    if (current === id) {
+      if (res.para) transcript.replace(para.i, res.para);
+      else load(id);
+    }
+    put(res.item);
+    toast(res.para ? t('Text corrected') : t('Paragraph deleted'), { action: t('Undo'), ms: 6000, run: () => undoCorrection(id) });
+  } catch (e) {
+    fail(e);
+    // What was typed must not be lost.
+    if (current === id && transcript.paras[para.i] === para && !isActive(recs.get(id))) transcript.edit(para, text.length, text);
+  }
+}
+
+async function undoCorrection(id) {
+  try {
+    put(await api(`history/${id}/undo`, 'POST'));
+    if (current === id) load(id);
+  } catch (e) {
+    fail(e);
+  }
+}
+
+// --- Microphone ---
+
+/** The microphone is being turned on. */
+let starting = false;
+/** The recording whose last words are being transcribed. */
+let finishing = null;
+
+/** Starts a new recording or continues `rec`. */
+async function record(rec) {
+  if (starting || finishing) return;
+  starting = true;
+  if (player.rec && !$('media').paused) player.toggle();
+  try {
+    await mic.open();
+    const day = new Intl.DateTimeFormat(lang, { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' }).format();
+    const lang_mode = rec ? rec.lang_mode : store.get('lang', 'auto');
+    const item = await api('mic', 'POST', { id: rec?.id, title: t('Recording, {0}', day), lang: lang_mode });
+    mic.begin(item.id, item.total_secs ?? 0);
+    put(item);
+    sidebar.clearSearch();
+    if (current !== item.id) open(item.id);
+  } catch (e) {
+    mic.close();
+    fail(e);
+  } finally {
+    starting = false;
+    showMic();
+  }
+}
+
+async function finishRecording(id = mic.id) {
+  if (!id || finishing) return;
+  finishing = id;
+  showMic();
+  if (mic.id) await mic.stop();
+  await api(`mic/${id}/stop`, 'POST').catch(() => {});
+  showMic();
+}
+
+function showMic() {
+  const on = !!mic.id && !finishing;
+  const label = on ? t('Finish recording') : t('Record from the microphone');
+  $('micBtn').classList.toggle('on', on);
+  setIcon($('micBtn'), on ? 'stop' : 'mic');
+  $('micBtn').title = `${label} (Ctrl+M)`;
+  $('micBtn').setAttribute('aria-label', label);
+  showRoom();
+}
+
+const toggleMic = () => (mic.id ? finishRecording() : record());
+
 async function save(rec, format) {
   try {
     const { path } = await api(`history/${rec.id}/save`, 'POST', { format });
@@ -282,6 +504,7 @@ async function relink(rec) {
 }
 
 function remove(rec) {
+  if (mic.id === rec.id) finishRecording();
   const next = current === rec.id ? sidebar.neighbor(1) ?? sidebar.neighbor(-1) : null;
   recs.delete(rec.id);
   removed.add(rec.id);
@@ -311,6 +534,7 @@ function remove(rec) {
 }
 
 const saveItems = (rec) => [
+  notes.id === rec.id && notes.sections.length > 0 && { icon: 'notes', text: t('Notes'), run: () => save(rec, 'notes') },
   { icon: 'text', text: t('Text'), run: () => save(rec, 'txt') },
   { icon: 'clock', text: t('Text with timestamps'), run: () => save(rec, 'timed') },
   { icon: 'subs', text: t('SRT subtitles'), run: () => save(rec, 'srt') },
@@ -319,12 +543,14 @@ const saveItems = (rec) => [
 
 const recordMenu = (rec) => [
   rec.status === 'processing' && { icon: 'close', text: t('Stop'), run: () => stop(rec) },
+  rec.status === 'recording' && { icon: 'stop', text: t('Finish recording'), run: () => finishRecording(rec.id) },
   rec.word_count > 0 && { icon: 'save', text: t('Save text'), run: () => save(rec, 'txt') },
   rec.word_count > 0 && { icon: 'subs', text: t('Save subtitles'), run: () => save(rec, 'srt') },
   { icon: 'edit', text: t('Rename'), run: () => askName(rec) },
   rec.source_exists
     ? { icon: 'folder', text: t('Show in folder'), run: () => api(`history/${rec.id}/reveal`, 'POST').catch(fail) }
     : { icon: 'link', text: t('Locate file'), run: () => relink(rec) },
+  notes.id === rec.id && notes.state?.state === 'done' && { icon: 'notes', text: t('Make the notes again'), run: () => (showTab('notes'), notes.make(true)) },
   rec.source_exists && !isActive(rec) && { icon: 'again', text: t('Transcribe again'), run: () => askAgain(rec) },
   '-',
   { icon: 'trash', text: t('Delete'), bad: true, run: () => remove(rec) },
@@ -404,7 +630,7 @@ if (!inWindow) {
 }
 
 /** The program window calls this. */
-window.fenek = {
+window.tool = {
   dragEnter: (n) => showDrop(n),
   dragLeave: () => showDrop(0),
   dropPaths(paths) {
@@ -418,7 +644,8 @@ window.fenek = {
 
 function flush() {
   if (player.rec) player.savePlace($('media').currentTime);
-  return Promise.allSettled([...undoable.values()].map((gone) => gone()));
+  transcript.editing?.finish(true);
+  return Promise.allSettled([saving, mic.id && finishRecording(), ...[...undoable.values()].map((gone) => gone())]);
 }
 addEventListener('pagehide', flush);
 
@@ -431,6 +658,7 @@ const seekCount = ([n, all]) => {
 
 function openSearch(query, near) {
   if (!recs.get(current) || !transcript.words) return;
+  showTab('text');
   $('seekBar').hidden = false;
   $('top').hidden = true;
   if (query != null) {
@@ -482,15 +710,15 @@ function settings() {
     box.append(label, control);
     return box;
   };
-  const speech = choice(LANG_MODES, store.get('lang', 'auto'), '', (v) => store.set('lang', v));
-  const about = el('p', 'about', t('Fenek'));
-  api('health').then((h) => (about.textContent = t('Fenek {0}, TinyASR model, GPL-3.0 license', h.version)), () => {});
+  const speech = speechChoice(store.get('lang', 'auto'), (v) => store.set('lang', v));
+  const about = el('p', 'about', 'TinyASR Tool');
+  api('health').then((h) => (about.textContent = t('TinyASR Tool {0}, GPL-3.0 license', h.version)), () => {});
   dialog({
     title: t('Settings'),
     body: [
       row(t('Theme'), '', choice([['system', t('Same as Windows')], ['light', t('Light')], ['dark', t('Dark')]], store.get('theme', 'system'), 'tabs', (v) => setLook('theme', v))),
       row(t('Text size'), '', choice([[13, 'S'], [15, 'M'], [17, 'L'], [20, 'XL']], store.get('fontSize', 15), 'tabs', (v) => setLook('fontSize', v))),
-      row(t('Speech language'), t('For new files'), el('span')),
+      row(t('Speech language'), t('For new files and recordings'), el('span')),
       speech,
       row(t('Interface language'), '', choice([['ru', 'Русский'], ['en', 'English']], lang, 'tabs', (v) => {
         store.set('ui', v);
@@ -510,7 +738,9 @@ function shortcuts() {
     ['V', t('Show or hide the video')],
     ['F', t('Video in full screen')],
     ['M', t('Mute or unmute')],
+    ['N', t('Switch between the text and the notes')],
     ['Ctrl+O', t('Add files')],
+    ['Ctrl+M', t('Start or finish recording from the microphone')],
     ['Ctrl+F', t('Find in the text of the recording')],
     ['Ctrl+K', t('Search all recordings')],
     ['Ctrl+Shift+C', t('Copy all text')],
@@ -525,31 +755,47 @@ $('menuBtn').onclick = (e) => {
   const dark = document.documentElement.dataset.theme === 'dark';
   menu(e.currentTarget, [
     { icon: 'plus', text: t('Add files'), key: 'Ctrl+O', run: pickFiles },
+    mic.id
+      ? { icon: 'stop', text: t('Finish recording'), key: 'Ctrl+M', run: () => finishRecording() }
+      : { icon: 'mic', text: t('Record from the microphone'), key: 'Ctrl+M', run: () => record() },
     { icon: 'moon', text: t('Night mode'), on: dark, run: () => setLook('theme', dark ? 'light' : 'dark') },
     { icon: 'gear', text: t('Settings'), run: settings },
     { icon: 'keys', text: t('Keyboard shortcuts'), run: shortcuts },
   ]);
 };
 $('addBtn').onclick = $('helloAdd').onclick = pickFiles;
+$('micBtn').onclick = $('helloMic').onclick = toggleMic;
+$('moreMic').onclick = () => record(recs.get(current));
+$('recStop').onclick = () => finishRecording(current);
 $('backBtn').onclick = leave;
+$('textTab').onclick = () => showTab('text');
+$('notesTab').onclick = () => showTab('notes');
+$('tabs').onkeydown = (e) => {
+  if (!['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  showTab(tab === 'text' ? 'notes' : 'text');
+  $(tab + 'Tab').focus();
+};
 $('copyBtn').onclick = copyAll;
 $('saveBtn').onclick = (e) => menu(e.currentTarget, saveItems(recs.get(current)));
 $('moreBtn').onclick = (e) => menu(e.currentTarget, recordMenu(recs.get(current)));
 
 // The browser menu (Back, Reload) is of no use in the program.
 addEventListener('contextmenu', (e) => {
-  if (!e.target.closest('input')) e.preventDefault();
+  if (!e.target.closest('input, textarea')) e.preventDefault();
 });
 
 addEventListener('keydown', (e) => {
   if (isMenuOpen() || document.querySelector('dialog[open]')) return;
   const ctrl = e.ctrlKey || e.metaKey;
-  const typing = e.target.closest('input');
+  const typing = e.target.closest('input, textarea');
   const rec = recs.get(current);
   // By key position, so that it works in the Russian layout too.
   const combo = (ctrl ? 'Ctrl+' : '') + (e.altKey ? 'Alt+' : '') + (e.shiftKey ? 'Shift+' : '') + e.code;
   const anywhere = {
     'Ctrl+KeyO': pickFiles,
+    'Ctrl+KeyM': toggleMic,
     'Ctrl+KeyF': () => (rec ? openSearch() : $('find').focus()),
     'Ctrl+KeyK': () => $('find').select(),
     'Ctrl+Shift+KeyC': copyAll,
@@ -569,6 +815,7 @@ addEventListener('keydown', (e) => {
     KeyV: () => player.showScreen($('screen').hidden),
     KeyF: () => player.fullscreen(),
     KeyM: () => player.toggleMute(),
+    KeyN: () => showTab(tab === 'text' ? 'notes' : 'text'),
     F2: () => askName(rec),
     Delete: () => remove(rec),
   };
@@ -589,9 +836,15 @@ function put(rec) {
   recs.set(rec.id, rec);
   const finished = before && isActive(before) && !isActive(rec) && rec.status !== 'cancelled';
   if (finished && (rec.id !== current || !document.hasFocus())) sidebar.markUnread(rec.id, rec.id !== current);
+  if (finishing === rec.id && rec.status !== 'recording') {
+    finishing = null;
+    showMic();
+  }
   sidebar.update(rec);
   if (rec.id !== current) return showTitle();
-  player.sync(rec);
+  if (rec.status === 'recording' || before?.status === 'recording') openPlayer(rec);
+  else player.sync(rec);
+  if (before?.status !== rec.status || before.edits !== rec.edits) notes.refresh(rec);
   // It is being transcribed again: the old text is out of date.
   if (rec.word_count === 0 && transcript.words && rec.status === 'queued') transcript.clear();
   showRoom();
@@ -645,7 +898,25 @@ function connect() {
     addChunk(ev);
     progress(ev);
   });
+  on('notes', (state) => {
+    notes.update(state);
+    const rec = recs.get(state.id);
+    if (state.state !== 'done' || !rec || (state.id === current && tab === 'notes')) return;
+    toast(t('Notes are ready: {0}', nameOf(rec)), {
+      action: t('Open'),
+      ms: 12000,
+      async run() {
+        await open(state.id);
+        if (current === state.id) showTab('notes');
+      },
+    });
+  });
+  on('partial', ({ id, runs }) => id === current && !early && transcript.partial(runs));
   on('removed', ({ id }) => {
+    if (finishing === id) {
+      finishing = null;
+      toast(t('Nothing was said, so nothing was saved'));
+    }
     removed.add(id);
     recs.delete(id);
     if (current === id) leave();

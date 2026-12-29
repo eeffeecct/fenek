@@ -22,13 +22,18 @@ pub fn choose(code: &str) {
     CHOSEN.store(if code == "ru" { RUSSIAN } else { ENGLISH }, Ordering::Relaxed);
 }
 
+/// Language of the interface: "en" or "ru".
+pub fn current() -> &'static str {
+    match CHOSEN.load(Ordering::Relaxed) {
+        RUSSIAN => "ru",
+        AS_IN_SYSTEM => system(),
+        _ => "en",
+    }
+}
+
 /// Picks one of two texts.
 pub fn tr(en: &'static str, ru: &'static str) -> &'static str {
-    match CHOSEN.load(Ordering::Relaxed) {
-        RUSSIAN => ru,
-        AS_IN_SYSTEM if system() == "ru" => ru,
-        _ => en,
-    }
+    if current() == "ru" { ru } else { en }
 }
 
 #[cfg(windows)]
@@ -71,6 +76,8 @@ mod tests {
         let dictionary = include_str!("../web/lang.js");
         for page in [
             include_str!("../web/app.js"),
+            include_str!("../web/mic.js"),
+            include_str!("../web/notes.js"),
             include_str!("../web/player.js"),
             include_str!("../web/sidebar.js"),
             include_str!("../web/transcript.js"),

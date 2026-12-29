@@ -49,7 +49,7 @@ export function clock(secs) {
 
 export function span(secs) {
   const min = Math.round(secs / 60);
-  if (min < 1) return t('{0} s', Math.max(1, Math.round(secs)));
+  if (secs < 60) return t('{0} s', Math.max(1, Math.round(secs)));
   if (min < 60) return t('{0} min', min);
   return min % 60 ? t('{0} h {1} min', Math.floor(min / 60), min % 60) : t('{0} h', min / 60);
 }
@@ -67,8 +67,16 @@ export function when(iso) {
 
 const MEDIA = /\.(mp4|mkv|mov|webm|avi|wmv|m4v|ts|flv|3gp|mpe?g|mp3|og[ga]|opus|m4a|wav|flac|aac|wma|amr|aiff)$/i;
 export const nameOf = (rec) => rec.title.replace(MEDIA, '') || rec.title;
-export const isActive = (rec) => rec.status === 'queued' || rec.status === 'processing';
+export const isActive = (rec) => ['queued', 'processing', 'recording'].includes(rec.status);
 export const partOf = (rec) => (rec.total_secs > 0 ? clamp(rec.processed_secs / rec.total_secs, 0, 1) : null);
+
+const languages = new Intl.DisplayNames([lang], { type: 'language', languageDisplay: 'standard' });
+/** Name of a language by its code, with a capital letter. */
+export function langName(code) {
+  // The only one the browser does not know.
+  const name = code === 'ba' ? t('Bashkir') : languages.of(code);
+  return name[0].toUpperCase() + name.slice(1);
+}
 
 /** Text in the form used for search. The length does not change, so match positions fit the original text. */
 export function fold(text) {

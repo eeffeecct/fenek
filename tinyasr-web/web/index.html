@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>Fenek</title>
+<title>TinyASR Tool</title>
 <script src="/theme.js"></script>
 <link rel="stylesheet" href="/styles.css">
 <link rel="icon" href="data:,">
@@ -21,6 +21,7 @@
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11.5" height="11.5" rx="2.5"/><path d="M15.5 8.5V6A2 2 0 0 0 13.5 4H6a2 2 0 0 0-2 2v7.500a2 2 0 0 0 2 2h2.5"/></symbol>
   <symbol id="i-save" viewBox="0 0 24 24"><path d="M12 4v11m-4.5-4.500L12 15l4.5-4.500M5 19.500h14"/></symbol>
   <symbol id="i-text" viewBox="0 0 24 24"><path d="M5 6h14M5 10.500h14M5 15h14M5 19.500h8"/></symbol>
+  <symbol id="i-notes" viewBox="0 0 24 24"><path d="M10 6.500h10M10 12h10M10 17.500h10M5 6.500h.01M5 12h.01M5 17.500h.01"/></symbol>
   <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 7.500V12l3 2"/></symbol>
   <symbol id="i-subs" viewBox="0 0 24 24"><rect x="3.5" y="5.5" width="17" height="13" rx="2.5"/><path d="M7 11h4m3 0h3M7 14.500h7m3 0h0"/></symbol>
   <symbol id="i-folder" viewBox="0 0 24 24"><path d="M4 18V6.500A1.5 1.5 0 0 1 5.5 5H9l2 2.500h7.500A1.5 1.5 0 0 1 20 9v9a1.5 1.5 0 0 1-1.5 1.500h-13A1.5 1.5 0 0 1 4 18Z"/></symbol>
@@ -42,6 +43,9 @@
   <symbol id="i-up" viewBox="0 0 24 24"><path d="m6 14.5 6-6 6 6"/></symbol>
   <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.500L19 7.5"/></symbol>
   <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v4.500m0 3h.01"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3.500" width="6" height="11" rx="3"/><path d="M5.500 11.500a6.500 6.500 0 0 0 13 0M12 18v3"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c5 5 5 11 0 16-5-5-5-11 0-16Z"/></symbol>
   <symbol id="i-wave" viewBox="0 0 24 24"><path stroke-width="2.2" d="M5 10.500v3M8.5 7.500v9M12 4.500v15M15.5 8.500v7M19 10.500v3"/></symbol>
   <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3A4 4 0 0 0 13 5.300l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3A4 4 0 0 0 11 18.700l1-1"/></symbol>
 </svg>
@@ -56,6 +60,7 @@
     </label>
   </header>
   <nav class="list" id="list" aria-label="Recording list"></nav>
+  <button class="fab mic" id="micBtn" title="Record from the microphone (Ctrl+M)" aria-label="Record from the microphone"><svg class="i"><use href="#i-mic"/></svg></button>
   <button class="fab" id="addBtn" title="Add files (Ctrl+O)" aria-label="Add files"><svg class="i"><use href="#i-plus"/></svg></button>
   <div class="grip" id="grip" aria-hidden="true"></div>
 </aside>
@@ -65,7 +70,10 @@
     <div class="hello-card" id="helloCard" hidden>
       <h1>Drop audio or video here</h1>
       <p>Several files or a whole folder at once are fine. There is no length limit, and Russian and English speech are told apart automatically. Everything runs on this computer, nothing is sent to the internet.</p>
-      <button class="btn" id="helloAdd">Choose files</button>
+      <div class="hello-do">
+        <button class="btn" id="helloAdd">Choose files</button>
+        <button class="link" id="helloMic">Record from the microphone</button>
+      </div>
     </div>
     <span class="pill" id="helloPill" hidden>Select a recording or drop files here</span>
   </section>
@@ -76,6 +84,10 @@
       <div class="top-name">
         <h2 id="title"></h2>
         <p id="subtitle"></p>
+      </div>
+      <div class="tabs" id="tabs" role="tablist" aria-label="What to show">
+        <button id="textTab" role="tab" aria-controls="feed">Text</button>
+        <button id="notesTab" role="tab" aria-controls="notes">Notes</button>
       </div>
       <button class="ib" id="searchBtn" title="Find in text (Ctrl+F)" aria-label="Find in text"><svg class="i"><use href="#i-search"/></svg></button>
       <button class="ib" id="copyBtn" title="Copy all text (Ctrl+Shift+C)" aria-label="Copy all text"><svg class="i"><use href="#i-copy"/></svg></button>
@@ -96,7 +108,8 @@
     </div>
 
     <div class="stage">
-      <div class="feed" id="feed" tabindex="-1"></div>
+      <div class="feed" id="feed" role="tabpanel" aria-labelledby="textTab" tabindex="-1"></div>
+      <div class="feed" id="notes" role="tabpanel" aria-labelledby="notesTab" tabindex="-1" hidden></div>
       <button class="fab-down" id="downBtn" aria-label="Down" hidden><svg class="i"><use href="#i-down"/></svg></button>
       <figure class="screen" id="screen" hidden>
         <video id="media" preload="metadata" playsinline></video>
@@ -118,6 +131,12 @@
       <button class="rate" id="rateBtn" title="Speed" aria-label="Playback speed" aria-haspopup="menu">1×</button>
       <button class="ib" id="volBtn" title="Volume (M to mute)" aria-label="Volume"><svg class="i"><use href="#i-sound"/></svg></button>
       <button class="ib" id="videoBtn" title="Show video (V)" aria-label="Show video" hidden><svg class="i"><use href="#i-video"/></svg></button>
+      <button class="ib" id="moreMic" title="Continue recording" aria-label="Continue recording" hidden><svg class="i"><use href="#i-mic"/></svg></button>
+    </footer>
+    <footer class="deck rec" id="recDeck" aria-label="Recording from the microphone" hidden>
+      <button class="play" id="recStop" title="Finish recording (Ctrl+M)" aria-label="Finish recording"><svg class="i"><use href="#i-stop"/></svg></button>
+      <time class="deck-t" id="recTime">0:00</time>
+      <canvas class="rec-wave" id="recWave" aria-hidden="true"></canvas>
     </footer>
   </section>
 

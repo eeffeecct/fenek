@@ -91,7 +91,7 @@ export class Sidebar {
       node.dataset.id = rec.id;
       const ava = el('span', 'ava');
       ava.style.setProperty('--tone', toneOf(rec.id));
-      ava.append(icon('wave'));
+      ava.append(icon(rec.source_kind === 'mic' ? 'mic' : 'wave'));
       const a = el('span', 'row-a');
       const b = el('span', 'row-b');
       r = { node, ava, name: el('span', 'row-name'), when: el('time', 'row-when'), say: el('span', 'row-say'), len: el('span', 'row-len'), dot: el('span', 'row-new') };
@@ -160,6 +160,7 @@ export class Sidebar {
     switch (rec.status) {
       case 'queued': return [t('In queue'), 'on'];
       case 'processing': return [part == null ? t('Transcribing…') : t('Transcribing, {0}%', Math.floor(part * 100)), 'on'];
+      case 'recording': return [t('Recording…'), 'rec'];
       case 'error': return [failure(rec), 'bad'];
       case 'done': return rec.word_count ? [rec.preview, ''] : [t('No speech found'), ''];
       default: return [t('Stopped at {0}', clock(rec.processed_secs)), ''];

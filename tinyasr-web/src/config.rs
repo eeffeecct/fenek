@@ -43,6 +43,11 @@ impl Config {
         self.models_dir.join("en-ru-uk.tzf")
     }
 
+    /// The neural network for notes, next to the library: `<root>/llm` for `<root>/tinyasr/models`.
+    pub fn llm_dir(&self) -> PathBuf {
+        self.models_dir.ancestors().nth(2).unwrap_or(&self.models_dir).join("llm")
+    }
+
     pub fn vad_model_path(&self) -> PathBuf {
         self.models_dir.join("silero_vad.onnx")
     }
@@ -173,8 +178,8 @@ where
 
     let models_dir = models_dir.unwrap_or_else(default_models_dir);
     let data_dir = data_dir.unwrap_or_else(default_data_dir);
-    let ffmpeg_bin = resolve_tool("FENEK_FFMPEG", "ffmpeg.exe", Path::new(FALLBACK_FFMPEG));
-    let ffprobe_bin = resolve_tool("FENEK_FFPROBE", "ffprobe.exe", Path::new(FALLBACK_FFPROBE));
+    let ffmpeg_bin = resolve_tool("TINYASR_TOOL_FFMPEG", "ffmpeg.exe", Path::new(FALLBACK_FFMPEG));
+    let ffprobe_bin = resolve_tool("TINYASR_TOOL_FFPROBE", "ffprobe.exe", Path::new(FALLBACK_FFPROBE));
 
     Ok(Config {
         port,
@@ -284,8 +289,8 @@ mod tests {
     #[test]
     fn strip_windows_verbatim_prefixes() {
         assert_eq!(
-            strip_verbatim_prefix(Path::new(r"\\?\D:\fenek\data")),
-            PathBuf::from(r"D:\fenek\data")
+            strip_verbatim_prefix(Path::new(r"\\?\D:\tool\data")),
+            PathBuf::from(r"D:\tool\data")
         );
         assert_eq!(
             strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\file.mp4")),
@@ -304,10 +309,10 @@ mod tests {
             "9000",
             "--strict-port",
             "--models-dir",
-            r"D:\fenek\tinyasr\models",
-            r"--data-dir=D:\fenek\data",
+            r"D:\tool\tinyasr\models",
+            r"--data-dir=D:\tool\data",
             "--dev-web",
-            r"D:\fenek\web",
+            r"D:\tool\web",
             "--open",
             "--threads=4",
         ])
@@ -315,11 +320,11 @@ mod tests {
 
         assert_eq!(cfg.port, 9000);
         assert!(cfg.strict_port);
-        assert_eq!(cfg.models_dir, PathBuf::from(r"D:\fenek\tinyasr\models"));
-        assert_eq!(cfg.data_dir, PathBuf::from(r"D:\fenek\data"));
+        assert_eq!(cfg.models_dir, PathBuf::from(r"D:\tool\tinyasr\models"));
+        assert_eq!(cfg.data_dir, PathBuf::from(r"D:\tool\data"));
         assert_eq!(
             cfg.dev_web,
-            Some(PathBuf::from(r"D:\fenek\web"))
+            Some(PathBuf::from(r"D:\tool\web"))
         );
         assert_eq!(cfg.mode, Mode::Browser);
         assert_eq!(cfg.threads, 4);

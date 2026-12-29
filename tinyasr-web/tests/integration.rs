@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use fenek::config::{FALLBACK_FFMPEG, normalize_path, resolve_tool};
-use fenek::json::{JsonValue, parse_json};
+use tinyasr_tool::config::{FALLBACK_FFMPEG, normalize_path, resolve_tool};
+use tinyasr_tool::json::{JsonValue, parse_json};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -46,9 +46,12 @@ struct ServerHandle {
 
 impl ServerHandle {
     fn spawn(data_dir: &Path) -> Self {
+        Self::with_models(data_dir, &models_dir())
+    }
+
+    fn with_models(data_dir: &Path, models_dir: &Path) -> Self {
         let port = pick_free_port();
-        let bin = PathBuf::from(env!("CARGO_BIN_EXE_fenek"));
-        let models_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tinyasr/models");
+        let bin = PathBuf::from(env!("CARGO_BIN_EXE_tinyasr-tool"));
 
         let child = Command::new(&bin)
             .args([
@@ -65,7 +68,7 @@ impl ServerHandle {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .expect("spawn fenek");
+            .expect("spawn tinyasr-tool");
 
         let handle = Self { child, port };
         handle.wait_healthy(Duration::from_secs(20));
@@ -82,7 +85,7 @@ impl ServerHandle {
             }
             thread::sleep(Duration::from_millis(100));
         }
-        panic!("fenek failed health check on port {}", self.port);
+        panic!("the program failed health check on port {}", self.port);
     }
 
     fn stop(mut self) {
@@ -96,6 +99,10 @@ impl Drop for ServerHandle {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+fn models_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../tinyasr/models")
 }
 
 fn pick_free_port() -> u16 {
@@ -240,7 +247,7 @@ impl EventStream {
             if text(&ev.data, "id") != id {
                 continue;
             }
-            let last = ev.event == "item" && !matches!(text(&ev.data, "status"), "queued" | "processing");
+            let last = ev.event == "item" && !matches!(text(&ev.data, "status"), "queued" | "processing" | "recording");
             out.push(ev);
             if last {
                 return out;
@@ -334,17 +341,17 @@ fn synthesize_sapi_wav(voice: &str, text: &str, out_wav: &Path) {
             "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; ",
             "Add-Type -AssemblyName System.Speech; ",
             "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; ",
-            "try {{ $s.SelectVoice($env:FENEK_TEST_VOICE) }} catch {{}}; ",
-            "$s.SetOutputToWaveFile($env:FENEK_TEST_OUT); ",
-            "$s.Speak($env:FENEK_TEST_TEXT); ",
+            "try {{ $s.SelectVoice($env:TINYASR_TOOL_TEST_VOICE) }} catch {{}}; ",
+            "$s.SetOutputToWaveFile($env:TINYASR_TOOL_TEST_OUT); ",
+            "$s.Speak($env:TINYASR_TOOL_TEST_TEXT); ",
             "$s.Dispose()"
         )
     );
     let status = Command::new("powershell.exe")
         .args(["-NoProfile", "-Command", &script])
-        .env("FENEK_TEST_VOICE", voice)
-        .env("FENEK_TEST_OUT", out_wav)
-        .env("FENEK_TEST_TEXT", text)
+        .env("TINYASR_TOOL_TEST_VOICE", voice)
+        .env("TINYASR_TOOL_TEST_OUT", out_wav)
+        .env("TINYASR_TOOL_TEST_TEXT", text)
         .stdin(Stdio::null())
         .status()
         .expect("run powershell SAPI5 TTS");
@@ -353,7 +360,7 @@ fn synthesize_sapi_wav(voice: &str, text: &str, out_wav: &Path) {
 }
 
 fn ffmpeg_bin() -> PathBuf {
-    resolve_tool("FENEK_FFMPEG", "ffmpeg.exe", Path::new(FALLBACK_FFMPEG))
+    resolve_tool("TINYASR_TOOL_FFMPEG", "ffmpeg.exe", Path::new(FALLBACK_FFMPEG))
 }
 
 fn run_ffmpeg(args: &[&str]) {
@@ -527,7 +534,7 @@ fn is_valid_srt_timestamp(ts: &str) -> bool {
 
 #[test]
 fn static_assets_health_and_offline_guarantees() {
-    let tmp = TempDir::new("fenek_it_static");
+    let tmp = TempDir::new("tinyasr_tool_it_static");
     let data_dir = tmp.path().join("data");
     let srv = ServerHandle::spawn(&data_dir);
 
@@ -579,7 +586,7 @@ fn static_assets_health_and_offline_guarantees() {
     let bad_lang = http_request(
         srv.port,
         "POST",
-        "/api/jobs?filename=test.wav&lang=fr",
+        "/api/jobs?filename=test.wav&lang=xx",
         &[("Content-Type", "application/octet-stream")],
         b"1234",
     )
@@ -591,7 +598,7 @@ fn static_assets_health_and_offline_guarantees() {
         "POST",
         "/api/jobs/local",
         &[("Content-Type", "application/json")],
-        br#"{"path":"D:\\nonexistent_fenek_12345.wav","lang":"auto"}"#,
+        br#"{"path":"D:\\nonexistent_tinyasr_tool_12345.wav","lang":"auto"}"#,
     )
     .unwrap();
     assert_eq!(missing_local.status, 404);
@@ -599,7 +606,7 @@ fn static_assets_health_and_offline_guarantees() {
 
 #[test]
 fn eight_media_formats_ru_en_lid_streaming_exports_restart_and_missing_source() {
-    let tmp = TempDir::new("fenek_it_e2e");
+    let tmp = TempDir::new("tinyasr_tool_it_e2e");
     let media_dir = tmp.path().join("fixtures");
     let data_dir = tmp.path().join("data");
     fs::create_dir_all(&media_dir).unwrap();
@@ -935,8 +942,8 @@ fn eight_media_formats_ru_en_lid_streaming_exports_restart_and_missing_source() 
 
 #[test]
 fn mixed_ru_en_transcription_switches_languages_and_persists_badges() {
-    let media_tmp = TempDir::new("fenek_mixed_media");
-    let data_tmp = TempDir::new("fenek_mixed_data");
+    let media_tmp = TempDir::new("tinyasr_tool_mixed_media");
+    let data_tmp = TempDir::new("tinyasr_tool_mixed_data");
 
     let ru_raw = media_tmp.path().join("part_ru.wav");
     let en_raw = media_tmp.path().join("part_en.wav");
@@ -1055,7 +1062,7 @@ fn mixed_ru_en_transcription_switches_languages_and_persists_badges() {
 
 #[test]
 fn stopped_work_continues_without_losing_or_repeating_words() {
-    let tmp = TempDir::new("fenek_it_resume");
+    let tmp = TempDir::new("tinyasr_tool_it_resume");
     let data_dir = tmp.path().join("data");
     let long = long_speech(tmp.path(), 60);
     let srv = ServerHandle::spawn(&data_dir);
@@ -1109,7 +1116,7 @@ fn stopped_work_continues_without_losing_or_repeating_words() {
 
 #[test]
 fn restart_search_rename_and_folders() {
-    let tmp = TempDir::new("fenek_it_misc");
+    let tmp = TempDir::new("tinyasr_tool_it_misc");
     let folder = tmp.path().join("папка");
     fs::create_dir_all(&folder).unwrap();
     synthesize_sapi_wav("Microsoft Irina Desktop", "Каждая таблица хранит строки, а индексы ускоряют поиск.", &folder.join("а.wav"));
@@ -1134,7 +1141,7 @@ fn restart_search_rename_and_folders() {
     assert_eq!(text(&items[0], "found").to_lowercase(), "таблица хранит");
 
     // Another language at the person's request
-    assert_eq!(post(srv.port, &format!("/api/jobs/{}/restart", ids[1]), "{\"lang\":\"fr\"}").status, 400);
+    assert_eq!(post(srv.port, &format!("/api/jobs/{}/restart", ids[1]), "{\"lang\":\"xx\"}").status, 400);
     assert_eq!(post(srv.port, &format!("/api/jobs/{}/restart", ids[1]), "{\"lang\":\"en\"}").status, 202);
     let last = stream.until_finished(ids[1]).pop().unwrap();
     assert_eq!((text(&last.data, "status"), text(&last.data, "lang_mode")), ("done", "en"));
@@ -1156,4 +1163,227 @@ fn restart_search_rename_and_folders() {
     while stream.next().event != "removed" {}
     let left = get_json(srv.port, "/api/history");
     assert_eq!(left.get("items").and_then(JsonValue::as_array).unwrap().len(), 1);
+}
+
+/// Sends sound as the page does: in pieces of 0.1 s, `faster` times faster than it was spoken.
+fn speak(port: u16, id: &str, pcm: &[u8], faster: u32) {
+    for (i, piece) in pcm.chunks(3200).enumerate() {
+        let resp = http_request(port, "POST", &format!("/api/mic/{id}/sound?at={}", i * 1600), &[], piece).unwrap();
+        assert_eq!(resp.status, 200, "{}", resp.body_str());
+        thread::sleep(Duration::from_millis(100) / faster);
+    }
+}
+
+#[test]
+fn microphone_recording_is_written_down_live_and_corrected_by_hand() {
+    let tmp = TempDir::new("tinyasr_tool_it_mic");
+    let speech = |voice: &str, text: &str, name: &str| {
+        let wav = tmp.path().join(format!("{name}.wav"));
+        let raw = tmp.path().join(format!("{name}.raw"));
+        synthesize_sapi_wav(voice, text, &wav);
+        run_ffmpeg(&["-i", wav.to_str().unwrap(), "-ar", "16000", "-ac", "1", "-f", "s16le", raw.to_str().unwrap()]);
+        fs::read(raw).unwrap()
+    };
+    let russian = speech("Microsoft Irina Desktop", "Сегодня мы поговорим о том, как устроены базы данных. Каждая таблица хранит строки, а индексы ускоряют поиск.", "ru");
+    let english = speech("Microsoft David Desktop", "Every table stores rows, and an index makes the search faster.", "en");
+
+    let srv = ServerHandle::spawn(&tmp.path().join("data"));
+    let mut stream = EventStream::open(srv.port);
+    let start = |body: &str| post(srv.port, "/api/mic", body);
+    let resp = start("{\"title\":\"Проба\",\"lang\":\"auto\"}");
+    assert_eq!(resp.status, 202, "{}", resp.body_str());
+    let rec = resp.json();
+    let id = text(&rec, "id").to_string();
+    assert_eq!((text(&rec, "status"), text(&rec, "title")), ("recording", "Проба"));
+    assert_eq!(start("{}").status, 409, "there is only one microphone");
+
+    speak(srv.port, &id, &russian, 4);
+    // The page did not get the answer and sent the last piece again: it must not be added twice.
+    let samples = russian.len() / 2;
+    let again = &russian[russian.len() - 3200..];
+    http_request(srv.port, "POST", &format!("/api/mic/{id}/sound?at={}", samples - 1600), &[], again).unwrap();
+    assert_eq!(post(srv.port, &format!("/api/history/{id}/edit"), "{\"p\":0,\"was\":\"\",\"text\":\"x\"}").status, 409);
+    assert_eq!(post(srv.port, &format!("/api/mic/{id}/stop"), "").status, 200);
+
+    let events = stream.until_finished(&id);
+    assert!(events.iter().any(|e| e.event == "partial"), "unfinished words must be shown");
+    let first = words_from_chunks(&events, 0);
+    let said = first.join(" ").to_lowercase();
+    assert!(said.contains("базы данных") && said.contains("поиск"), "{said}");
+    let rec = get_json(srv.port, &format!("/api/history/{id}"));
+    assert_eq!((text(&rec, "status"), text(&rec, "lang")), ("done", "ru"));
+    let secs = |rec: &JsonValue| rec.get("total_secs").and_then(JsonValue::as_f64).unwrap();
+    let before = secs(&rec);
+    assert!((before - samples as f64 / 16000.0).abs() < 0.01, "{before} s");
+    let wav = PathBuf::from(text(&rec, "source_path"));
+    assert_eq!(fs::metadata(&wav).unwrap().len(), 44 + russian.len() as u64);
+
+    // The same recording is continued, now in English.
+    assert_eq!(start(&format!("{{\"id\":\"{id}\",\"lang\":\"auto\"}}")).status, 202);
+    speak(srv.port, &id, &english, 4);
+    post(srv.port, &format!("/api/mic/{id}/stop"), "");
+    let events = stream.until_finished(&id);
+    let second = words_from_chunks(&events, first.len() as u64).join(" ").to_lowercase();
+    assert!(second.contains("table") && second.contains("faster"), "{second}");
+    let rec = get_json(srv.port, &format!("/api/history/{id}"));
+    assert_eq!(text(&rec, "lang"), "ru+en");
+    assert!((secs(&rec) - before - english.len() as f64 / 32000.0).abs() < 0.01);
+
+    // A correction: the time of the other words does not change, search finds the new text.
+    let para = |i: usize| {
+        let rec = get_json(srv.port, &format!("/api/history/{id}?compact=1"));
+        rec.get("paragraphs").and_then(JsonValue::as_array).unwrap()[i].clone()
+    };
+    let old = para(0);
+    let words: Vec<String> = old.get("w").and_then(JsonValue::as_array).unwrap().iter().filter_map(JsonValue::as_str).map(str::to_string).collect();
+    let was = collect_transcript_text(&rec).split("\n\n").next().unwrap().to_string();
+    let quoted = |s: &str| JsonValue::String(s.to_string()).to_compact_string();
+    let edit = |was: &str, new: &str| post(srv.port, &format!("/api/history/{id}/edit"), &format!("{{\"p\":0,\"was\":{},\"text\":{}}}", quoted(was), quoted(new)));
+    let new = was.replacen(&words[1], "Гриша", 1);
+    assert_eq!(edit("другой текст", &new).status, 400);
+    let resp = edit(&was, &new);
+    assert_eq!(resp.status, 200, "{}", resp.body_str());
+    let fixed = para(0);
+    assert_eq!(fixed.get("w").and_then(JsonValue::as_array).unwrap()[1].as_str(), Some("Гриша"));
+    assert_eq!(fixed.get("t").map(JsonValue::to_compact_string), old.get("t").map(JsonValue::to_compact_string));
+    let found = get_json(srv.port, &format!("/api/search?q={}", percent_encode("гриша")));
+    assert_eq!(found.get("items").and_then(JsonValue::as_array).unwrap().len(), 1);
+    assert_eq!(post(srv.port, &format!("/api/history/{id}/undo"), "").status, 200);
+    assert_eq!(para(0).to_compact_string(), old.to_compact_string());
+    assert_eq!(post(srv.port, &format!("/api/history/{id}/undo"), "").status, 400);
+
+    // The sound of the recording belongs to the program and goes away with it.
+    http_request(srv.port, "DELETE", &format!("/api/history/{id}"), &[], &[]).unwrap();
+    assert!(!wav.exists());
+}
+
+#[test]
+fn model_of_another_language_is_unpacked_when_needed() {
+    let tmp = TempDir::new("tinyasr_tool_it_lang");
+    let models = tmp.path().join("tinyasr/models");
+    fs::create_dir_all(&models).unwrap();
+    fs::copy(models_dir().join("../../prepare.ps1"), tmp.path().join("prepare.ps1")).unwrap();
+    fs::write(tmp.path().join("tinyasr/Cargo.toml"), "").unwrap();
+    let packed = "en-es-it-pt.tzf.gz";
+    if !models_dir().join(packed).is_file() {
+        eprintln!("skipped: {packed} is not downloaded");
+        return;
+    }
+    for name in ["en-ru-uk.tzf", "silero_vad.onnx", "tinylid.bin", "tinypar.tpar", packed] {
+        fs::copy(models_dir().join(name), models.join(name)).unwrap();
+    }
+    let wav = tmp.path().join("a.wav");
+    synthesize_sapi_wav("Microsoft David Desktop", "Barcelona, Madrid, Valencia. Problema, momento, animal, normal, natural.", &wav);
+
+    let srv = ServerHandle::with_models(&tmp.path().join("data"), &models);
+    let list = get_json(srv.port, "/api/languages");
+    let ready = |code: &str| {
+        let items = list.get("items").and_then(JsonValue::as_array).unwrap();
+        items.iter().find(|l| text(l, "code") == code).and_then(|l| l.get("ready")).and_then(JsonValue::as_bool)
+    };
+    assert_eq!((ready("ru"), ready("es"), ready("de")), (Some(true), Some(true), Some(false)));
+
+    let mut stream = EventStream::open(srv.port);
+    let id = add_local(srv.port, &wav, "es");
+    let last = stream.until_finished(&id).pop().unwrap();
+    assert_eq!((text(&last.data, "status"), text(&last.data, "lang")), ("done", "es"), "{}", text(&last.data, "error"));
+    assert!(models.join("en-es-it-pt.tzf").is_file());
+}
+
+/// Needs the neural network (`prepare.ps1 -Notes`), without it there is nothing to test.
+#[test]
+fn notes_are_written_stopped_continued_and_marked_as_outdated() {
+    let ready = Path::new(env!("CARGO_MANIFEST_DIR")).join("../llm/model").read_dir().is_ok_and(|mut d| d.next().is_some());
+    let data = TempDir::new("tinyasr_tool_notes");
+    let history = data.path().join("history");
+    fs::create_dir_all(&history).unwrap();
+    let speech = [
+        "Сегодня мы разберём, как устроен сборщик мусора в Java. Он находит объекты, на которые никто не ссылается, и освобождает память.",
+        "Чтобы программа не останавливалась надолго, объекты создают заранее и берут из пула. Это называется пул объектов. Он нужен там, где важна каждая миллисекунда, например на бирже.",
+        "К следующему занятию напишите свой пул объектов на тысячу элементов и измерьте, сколько времени занимают остановки. Срок сдачи в пятницу.",
+    ];
+    let mut paragraphs = Vec::new();
+    for (i, text) in speech.iter().enumerate() {
+        let from = i as f32 * 60.0;
+        let words: Vec<String> = text
+            .split(' ')
+            .enumerate()
+            .map(|(n, w)| format!("{{\"start\":{},\"end\":{},\"text\":\"{w}\"}}", from + n as f32, from + n as f32 + 0.8))
+            .collect();
+        paragraphs.push(format!("{{\"start\":{from},\"end\":{},\"lang\":\"ru\",\"words\":[{}]}}", from + 50.0, words.join(",")));
+    }
+    for (id, paragraphs) in [("long", paragraphs.join(",")), ("short", paragraphs[0].clone())] {
+        let record = format!(
+            "{{\"id\":\"{id}\",\"title\":\"Лекция.mp3\",\"created_at\":\"2026-12-29T10:00:00Z\",\"source_path\":\"\",\"lang\":\"ru\",\
+             \"status\":\"done\",\"duration_secs\":180,\"processed_secs\":180,\"paragraphs\":[{paragraphs}]}}"
+        );
+        fs::write(history.join(format!("{id}.json")), record).unwrap();
+    }
+
+    let server = ServerHandle::spawn(data.path());
+    let port = server.port;
+    let state = |id: &str| get_json(port, &format!("/api/notes/{id}"));
+    assert_eq!(http_request(port, "GET", "/api/notes/nobody", &[], &[]).unwrap().status, 404);
+    assert_eq!(text(&state("long"), "state"), "none");
+    assert_eq!(state("long").get("model").and_then(JsonValue::as_bool), Some(ready));
+    assert_eq!(post(port, "/api/notes/short", "{}").status, 400, "there is nothing to shorten");
+    if !ready {
+        assert_eq!(post(port, "/api/notes/long", "{}").status, 400);
+        eprintln!("the neural network is not downloaded, notes are not tested");
+        return;
+    }
+
+    let make = |body: &str| {
+        let resp = http_request(port, "POST", "/api/notes/long", &[("X-UI-Language", "ru")], body.as_bytes()).unwrap();
+        assert_eq!(resp.status, 202, "{}", resp.body_str());
+    };
+    let wait = |wanted: &str| {
+        let began = Instant::now();
+        loop {
+            let now = state("long");
+            match text(&now, "state") {
+                s if s == wanted => return now,
+                "error" => panic!("{}", text(&now, "error")),
+                _ => assert!(began.elapsed() < Duration::from_secs(150), "no {wanted}: {}", text(&now, "state")),
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    // Stopping is quick, even while the model is reading.
+    make("{}");
+    wait("working");
+    let began = Instant::now();
+    assert_eq!(post(port, "/api/notes/long/stop", "").status, 200);
+    wait("none");
+    assert!(began.elapsed() < Duration::from_secs(3), "stopped in {:?}", began.elapsed());
+
+    let mut events = EventStream::open(port);
+    make("{}");
+    let done = wait("done");
+    let sections = done.get("sections").and_then(JsonValue::as_array).unwrap();
+    assert!(!sections.is_empty());
+    let starts: Vec<f32> = sections.iter().map(|s| s.get("start").and_then(JsonValue::as_f32).unwrap()).collect();
+    assert!(starts.is_sorted() && starts.iter().all(|s| [0.0, 60.0, 120.0].contains(s)), "{starts:?}");
+    let all = http_request(port, "GET", "/api/notes/long", &[], &[]).unwrap().body_str().to_lowercase();
+    assert!(all.contains("пул") && all.contains("пятниц"), "{all}");
+    assert_eq!(done.get("stale").and_then(JsonValue::as_bool), Some(false));
+    let shown = std::iter::from_fn(|| Some(events.next())).take_while(|e| e.event != "notes" || text(&e.data, "state") != "done").count();
+    assert!(shown > 20, "the notes appear while they are being written: {shown}");
+
+    let file = http_request(port, "GET", "/api/history/long/export?format=notes", &[], &[]).unwrap();
+    assert!(file.body_str().starts_with("# Лекция\n\n"), "{}", file.body_str());
+    assert!(file.body_str().contains("\n## "), "{}", file.body_str());
+
+    // A correction makes the notes out of date, but does not remove them.
+    let body = format!("{{\"p\":0,\"was\":\"{}\",\"text\":\"Другое начало.\"}}", speech[0]);
+    assert_eq!(post(port, "/api/history/long/edit", &body).status, 200);
+    let now = state("long");
+    assert_eq!((text(&now, "state"), now.get("stale").and_then(JsonValue::as_bool)), ("done", Some(true)));
+
+    let notes = data.path().join("notes/long.json");
+    assert!(notes.is_file());
+    assert_eq!(http_request(port, "DELETE", "/api/history/long", &[], &[]).unwrap().status, 200);
+    assert!(!notes.exists(), "the notes are deleted with the recording");
+    server.stop();
 }

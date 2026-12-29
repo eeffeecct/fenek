@@ -10,7 +10,7 @@ use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::Instant;
 
@@ -18,6 +18,7 @@ use tinyasr::{DEFAULT_BEAM, Files, Models, Transcription, Vad, Word, lid};
 
 use crate::config::Config;
 use crate::ffmpeg::{PcmDecoder, PcmKillHandle, probe_media};
+use crate::languages;
 use crate::music::{self, Heard};
 use crate::platform;
 use crate::segment::{Block, Loudness, SR, Splitter};
@@ -37,13 +38,19 @@ const SWITCH_COST: f32 = 1.6;
 const SWITCH_COST_AFTER_PAUSE: f32 = 0.45;
 const READ_SAMPLES: usize = SR;
 
+/// A recognition model with everything it needs to listen.
 pub struct AsrEngine {
     pub models: Models,
-    pub lid: lid::Model,
-    vad: Vad,
+    lid: Arc<lid::Model>,
+    pub vad: Arc<Vad>,
     asr_path: PathBuf,
+    vad_path: PathBuf,
     /// The same model without the speech detector, for music. Loaded when music is met for the first time.
     open: OnceLock<Result<Models, String>>,
+}
+
+fn not_loaded(path: &Path, why: impl std::fmt::Display) -> String {
+    format!("Could not load the model: {}: {why}", path.display())
 }
 
 impl AsrEngine {
@@ -55,37 +62,45 @@ impl AsrEngine {
 
         // One thread per block: eight independent blocks go noticeably faster
         // than one block split between eight threads.
-        let mut models = Models::load_file(&asr_path, &vad_path)
-            .map_err(|e| format!("Could not load the model: {}: {e}", asr_path.display()))?;
+        let mut models = Models::load_file(&asr_path, &vad_path).map_err(|e| not_loaded(&asr_path, e))?;
         if para_path.is_file() {
-            models
-                .set_para_file(Some(&para_path))
-                .map_err(|e| format!("Could not load the model: {}: {e}", para_path.display()))?;
+            models.set_para_file(Some(&para_path)).map_err(|e| not_loaded(&para_path, e))?;
         }
 
-        let vad_bytes = fs::read(&vad_path)
-            .map_err(|e| format!("Could not load the model: {}: {e}", vad_path.display()))?;
-        let vad = Vad::from_onnx(&vad_bytes)
-            .map_err(|e| format!("Could not load the model: {}: {e}", vad_path.display()))?;
-        let lid = lid::Model::from_file(&lid_path)
-            .map_err(|e| format!("Could not load the model: {}: {e}", lid_path.display()))?;
+        let vad_bytes = fs::read(&vad_path).map_err(|e| not_loaded(&vad_path, e))?;
+        let vad = Vad::from_onnx(&vad_bytes).map_err(|e| not_loaded(&vad_path, e))?;
+        let lid = lid::Model::from_file(&lid_path).map_err(|e| not_loaded(&lid_path, e))?;
 
-        Ok(Self { models, lid, vad, asr_path, open: OnceLock::new() })
+        Ok(Self { models, lid: Arc::new(lid), vad: Arc::new(vad), asr_path, vad_path, open: OnceLock::new() })
+    }
+
+    /// Another recognition model next to this one; the small helper models are shared.
+    fn sibling(&self, asr_path: PathBuf, para_path: Option<&Path>, threads: usize) -> Result<Self, String> {
+        let mut models = Models::load_file(&asr_path, &self.vad_path).map_err(|e| not_loaded(&asr_path, e))?;
+        if let Some(para) = para_path.filter(|p| p.is_file()) {
+            models.set_para_file(Some(para)).map_err(|e| not_loaded(para, e))?;
+        }
+        if threads > 1 {
+            models.set_threads(threads);
+        }
+        Ok(Self {
+            models,
+            lid: Arc::clone(&self.lid),
+            vad: Arc::clone(&self.vad),
+            asr_path,
+            vad_path: self.vad_path.clone(),
+            open: OnceLock::new(),
+        })
     }
 
     fn open_models(&self) -> Result<&Models, String> {
         self.open
             .get_or_init(|| {
-                let failed = |e: String| format!("Could not load the model: {}: {e}", self.asr_path.display());
-                let asr = fs::read(&self.asr_path).map_err(|e| failed(e.to_string()))?;
-                Models::load(Files { asr: &asr, vad: &music::always_speech_vad() }).map_err(|e| failed(e.to_string()))
+                let asr = fs::read(&self.asr_path).map_err(|e| not_loaded(&self.asr_path, e))?;
+                Models::load(Files { asr: &asr, vad: &music::always_speech_vad() }).map_err(|e| not_loaded(&self.asr_path, e))
             })
             .as_ref()
             .map_err(Clone::clone)
-    }
-
-    pub fn langs(&self) -> Vec<&str> {
-        self.models.langs()
     }
 
     /// Probabilities of the `candidates` languages for a piece of speech.
@@ -100,15 +115,74 @@ impl AsrEngine {
     }
 }
 
+/// The main model and at most one more: of another language or for the microphone.
+pub struct Engines {
+    cfg: Config,
+    main: Arc<AsrEngine>,
+    /// The last used model of another language.
+    other: Mutex<Option<(&'static str, Arc<AsrEngine>)>>,
+    /// The last used model for live speech: it spreads one phrase over several threads.
+    live: Mutex<Option<(&'static str, Arc<AsrEngine>)>>,
+}
+
+impl Engines {
+    /// Threads for live speech: enough to keep up with the speaker, and the rest of the computer stays free.
+    const LIVE_THREADS: usize = 4;
+
+    pub fn load(cfg: &Config) -> Result<Self, String> {
+        Ok(Self { cfg: cfg.clone(), main: Arc::new(AsrEngine::load(cfg)?), other: Mutex::default(), live: Mutex::default() })
+    }
+
+    /// The model for a language mode ("auto", "ru", "de"…).
+    pub fn for_files(&self, lang_mode: &str) -> Result<Arc<AsrEngine>, String> {
+        match model_of(lang_mode) {
+            languages::MAIN_MODEL => Ok(Arc::clone(&self.main)),
+            model => self.cached(&self.other, model, 1),
+        }
+    }
+
+    pub fn for_live(&self, lang_mode: &str) -> Result<Arc<AsrEngine>, String> {
+        self.cached(&self.live, model_of(lang_mode), self.cfg.threads.clamp(1, Self::LIVE_THREADS))
+    }
+
+    fn cached(
+        &self,
+        place: &Mutex<Option<(&'static str, Arc<AsrEngine>)>>,
+        model: &'static str,
+        threads: usize,
+    ) -> Result<Arc<AsrEngine>, String> {
+        let mut place = place.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((name, engine)) = &*place
+            && *name == model
+        {
+            return Ok(Arc::clone(engine));
+        }
+        *place = None; // free the memory before loading the next one
+        languages::prepare_model(&self.cfg.models_dir, model)?;
+        let path = self.cfg.models_dir.join(format!("{model}.tzf"));
+        let engine = Arc::new(self.main.sibling(path, Some(&self.cfg.para_model_path()), threads)?);
+        *place = Some((model, Arc::clone(&engine)));
+        Ok(engine)
+    }
+}
+
+fn model_of(lang_mode: &str) -> &'static str {
+    languages::find(lang_mode).map_or(languages::MAIN_MODEL, |l| l.model)
+}
+
+/// The languages of a mode, or `None` if they have to be detected.
+pub fn fixed_languages(lang_mode: &str) -> Option<Vec<&'static str>> {
+    languages::find(lang_mode).map(|l| vec![l.code])
+}
+
 pub fn validate_lang_mode(raw: &str) -> Result<String, String> {
     let norm = raw.trim().to_ascii_lowercase();
     match norm.as_str() {
         "" | "auto" => Ok("auto".to_string()),
         "mixed" | "ru+en" | "en+ru" => Ok("mixed".to_string()),
-        "ru" | "en" | "uk" => Ok(norm),
-        other => Err(format!(
-            "Unknown language: {other}, expected auto, mixed, ru, en or uk"
-        )),
+        code => languages::find(code)
+            .map(|l| l.code.to_string())
+            .ok_or_else(|| format!("Unknown language: {code}, expected auto, ru, en or a code from /api/languages")),
     }
 }
 
@@ -168,7 +242,7 @@ pub struct JobSpec<'a> {
 // --- Paragraphs ---
 
 /// Groups words into paragraphs by language changes, pauses and ends of sentences.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct ParagraphBuilder {
     count: usize,
     start: f32,
@@ -245,9 +319,9 @@ impl ParagraphBuilder {
     }
 }
 
-fn ends_sentence(word: &str) -> bool {
-    word.trim_end_matches(['"', '\'', '»', ')', ']', '”', '’'])
-        .ends_with(['.', '?', '!', '…'])
+pub fn ends_sentence(word: &str) -> bool {
+    word.trim_end_matches(['"', '\'', '»', ')', ']', '”', '’', '」'])
+        .ends_with(['.', '?', '!', '…', '。', '？', '！', '।', '۔', '؟'])
 }
 
 // --- Choosing the language ---
@@ -302,8 +376,7 @@ fn middle(pcm: &[f32], max: usize) -> &[f32] {
 
 /// Languages of the recording, the main one first, and how sure we are of it.
 fn pick_languages(engine: &AsrEngine, blocks: &[Block]) -> (Vec<&'static str>, f32) {
-    const ALL: [&str; 3] = ["ru", "en", "uk"];
-    let mut sum = [0.0f32; 3];
+    let mut sum = [0.0f32; languages::AUTO.len()];
     let mut heard = 0;
     for b in blocks {
         // In music the phrases of the detector cannot be trusted: listen to everything in a row.
@@ -313,23 +386,14 @@ fn pick_languages(engine: &AsrEngine, blocks: &[Block]) -> (Vec<&'static str>, f
                 continue;
             }
             let part = middle(&b.pcm[s..e], LID_SAMPLES * 2);
-            for (acc, p) in sum.iter_mut().zip(engine.lang_probs(part, &ALL)) {
+            for (acc, p) in sum.iter_mut().zip(engine.lang_probs(part, &languages::AUTO)) {
                 *acc += p * part.len() as f32;
             }
             heard += part.len();
         }
     }
-    if heard == 0 {
-        return (vec!["ru", "en"], 0.0);
-    }
-    let p = sum.map(|v| v / heard as f32);
-    // Russian and Ukrainian sound alike: take Ukrainian only if it is clearly stronger.
-    let (slavic, slavic_p) = if p[2] > p[0] * 1.5 { ("uk", p[2]) } else { ("ru", p[0]) };
-    if p[1] > slavic_p {
-        (vec!["en", slavic], p[1])
-    } else {
-        (vec![slavic, "en"], slavic_p)
-    }
+    let [ru, en] = sum.map(|v| v / heard.max(1) as f32);
+    if en > ru { (vec!["en", "ru"], en) } else { (vec!["ru", "en"], ru) }
 }
 
 // --- Transcribing one block ---
@@ -466,7 +530,7 @@ fn transcribe_block(
 
 /// Speech: a language for every phrase, then transcription in stretches of one language.
 /// `again`: listen once more to the places where there is a voice but no words.
-fn transcribe_speech(
+pub(crate) fn transcribe_speech(
     engine: &AsrEngine,
     block: &Block,
     langs: &[&'static str],
@@ -544,7 +608,7 @@ fn decode(
     to: usize,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<Word>, AsrJobFailure> {
-    let mut tr = Transcription::new(models, lang, beam).map_err(AsrJobFailure::Failed)?;
+    let mut tr = Transcription::new(models, languages::own_code(lang), beam).map_err(AsrJobFailure::Failed)?;
     tr.push(&block.pcm[from..to]);
     tr.finish();
     let offset = from as f32 / SR as f32;
@@ -906,12 +970,7 @@ fn read_blocks(
     msgs: &mpsc::Sender<Msg>,
     halted: &dyn Fn() -> bool,
 ) -> Result<(), AsrJobFailure> {
-    let mut langs: Option<Vec<&'static str>> = match lang_mode {
-        "ru" => Some(vec!["ru"]),
-        "en" => Some(vec!["en"]),
-        "uk" => Some(vec!["uk"]),
-        _ => None,
-    };
+    let mut langs = fixed_languages(lang_mode);
     if let Some(l) = &langs {
         let _ = msgs.send(Msg::Languages(l.clone(), None));
     }
@@ -1090,18 +1149,18 @@ fn resumed_bars(loud: &Loudness, offset: f32, total: f32, old: &[u8]) -> Vec<u8>
 
 /// How many words were spoken in each language.
 #[derive(Default)]
-struct LangShare([usize; 3]);
+pub struct LangShare(Vec<(String, usize)>);
 
 impl LangShare {
-    const CODES: [&'static str; 3] = ["ru", "en", "uk"];
-
     fn bump(&mut self, lang: Option<&str>, words: usize) {
-        if let Some(i) = Self::CODES.iter().position(|c| Some(*c) == lang) {
-            self.0[i] += words;
+        let Some(lang) = lang else { return };
+        match self.0.iter_mut().find(|(l, _)| l == lang) {
+            Some((_, n)) => *n += words,
+            None => self.0.push((lang.to_string(), words)),
         }
     }
 
-    fn from_paragraphs(done: &[ParagraphItem]) -> Self {
+    pub fn from_paragraphs(done: &[ParagraphItem]) -> Self {
         let mut s = Self::default();
         for p in done {
             s.bump(p.lang.as_deref(), p.words.len());
@@ -1109,21 +1168,22 @@ impl LangShare {
         s
     }
 
-    fn add(&mut self, deltas: &[NewWordDelta]) {
+    pub fn add(&mut self, deltas: &[NewWordDelta]) {
         for d in deltas {
             self.bump(d.para_lang.as_deref(), 1);
         }
     }
 
+    pub fn words_in(&self, lang: &str) -> usize {
+        self.0.iter().find(|(l, _)| l == lang).map_or(0, |(_, n)| *n)
+    }
+
     /// "ru", "en" or "ru+en": a language gets into the label if it has at least 2% of the words.
-    fn label(&self, main: &str) -> String {
-        let total: usize = self.0.iter().sum();
-        let used: Vec<&str> = Self::CODES
-            .into_iter()
-            .zip(self.0)
-            .filter(|(_, n)| *n > 0 && n * 50 >= total)
-            .map(|(c, _)| c)
-            .collect();
+    pub fn label(&self, main: &str) -> String {
+        let total: usize = self.0.iter().map(|(_, n)| n).sum();
+        let mut used: Vec<&str> = self.0.iter().filter(|(_, n)| *n > 0 && n * 50 >= total).map(|(l, _)| l.as_str()).collect();
+        // Russian first, then English: the label does not depend on who spoke first.
+        used.sort_by_key(|l| languages::AUTO.iter().position(|a| a == l).unwrap_or(languages::AUTO.len()));
         if used.is_empty() { main.to_string() } else { used.join("+") }
     }
 }
@@ -1251,7 +1311,9 @@ mod tests {
         assert_eq!(validate_lang_mode("RU+EN").unwrap(), "mixed");
         assert_eq!(validate_lang_mode(" RU ").unwrap(), "ru");
         assert_eq!(validate_lang_mode("Uk").unwrap(), "uk");
-        assert!(validate_lang_mode("de").is_err());
+        assert_eq!(validate_lang_mode("DE").unwrap(), "de");
+        assert_eq!(validate_lang_mode("sr-latn").unwrap(), "sr-Latn");
+        assert!(validate_lang_mode("xx").is_err());
         assert!(validate_lang_mode("ru,en").is_err());
     }
 
@@ -1305,9 +1367,11 @@ mod tests {
 
     #[test]
     fn language_label_ignores_stray_words() {
-        assert_eq!(LangShare([100, 1, 0]).label("ru"), "ru");
-        assert_eq!(LangShare([90, 10, 0]).label("ru"), "ru+en");
-        assert_eq!(LangShare([0, 0, 0]).label("en"), "en");
+        let share = |words: &[(&str, usize)]| LangShare(words.iter().map(|(l, n)| (l.to_string(), *n)).collect());
+        assert_eq!(share(&[("ru", 100), ("en", 1)]).label("ru"), "ru");
+        assert_eq!(share(&[("en", 10), ("ru", 90)]).label("ru"), "ru+en");
+        assert_eq!(share(&[("de", 5)]).label("de"), "de");
+        assert_eq!(share(&[]).label("en"), "en");
     }
 
     #[test]

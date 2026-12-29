@@ -3,13 +3,13 @@
 use std::sync::Arc;
 use std::thread;
 
-use fenek::config::{Config, Mode};
-use fenek::jobs::JobManager;
-use fenek::json::{JsonValue, escape_json};
-use fenek::lang::tr;
-use fenek::server::{self, Server};
-use fenek::storage::Storage;
-use fenek::{platform, window};
+use tinyasr_tool::config::{Config, Mode};
+use tinyasr_tool::jobs::JobManager;
+use tinyasr_tool::json::{JsonValue, escape_json};
+use tinyasr_tool::lang::tr;
+use tinyasr_tool::server::{self, Server};
+use tinyasr_tool::storage::Storage;
+use tinyasr_tool::{platform, window};
 
 fn main() {
     let cfg = match Config::from_env_and_args() {
@@ -23,7 +23,7 @@ fn main() {
     if let Err(e) = run(cfg) {
         eprintln!("{e}");
         if !quiet {
-            platform::show_error(tr("Fenek did not start", "Фенек не запустился"), &e);
+            platform::show_error(tr("TinyASR Tool did not start", "TinyASR Tool не запустился"), &e);
         }
         std::process::exit(1);
     }
@@ -46,7 +46,7 @@ fn run(cfg: Config) -> Result<(), String> {
     }
 
     let url = server.url();
-    println!("Fenek: {url}");
+    println!("TinyASR Tool: {url}");
     let accept = {
         let server = Arc::clone(&server);
         thread::spawn(move || server.run(listener))

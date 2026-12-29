@@ -6,8 +6,8 @@ fn main() {
     }
     let mut res = winresource::WindowsResource::new();
     res.set_icon("assets/icon.ico")
-        .set("FileDescription", "Fenek")
-        .set("ProductName", "Fenek");
+        .set("FileDescription", "TinyASR Tool")
+        .set("ProductName", "TinyASR Tool");
     if let Err(e) = res.compile() {
         // The program works the same without the icon.
         println!("cargo:warning=the icon is not embedded: {e}");

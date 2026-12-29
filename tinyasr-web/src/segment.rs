@@ -23,6 +23,8 @@ const EDGE: usize = chunks(0.5);
 const MAX_UTTERANCE: usize = chunks(12.0);
 /// The first blocks are short so that text appears at once; later ones are longer to give the model enough context.
 const TARGETS: [f32; 5] = [8.0, 12.0, 18.0, 26.0, 36.0];
+/// Live speech goes in short blocks: the unfinished one is transcribed again several times a second.
+const LIVE_TARGET: f32 = 10.0;
 
 const fn chunks(secs: f32) -> usize {
     (secs * SR as f32 / CHUNK as f32) as usize
@@ -76,6 +78,7 @@ struct Segmenter {
     pauses: Vec<(usize, usize)>,
     /// How many blocks have been handed over.
     count: usize,
+    live: bool,
 }
 
 impl Segmenter {
@@ -101,7 +104,7 @@ impl Segmenter {
         if self.first_speech.is_some() {
             self.emit(self.flags.len(), out);
         }
-        *self = Self { base: next, count: self.count, ..Self::default() };
+        *self = Self { base: next, count: self.count, live: self.live, ..Self::default() };
     }
 
     fn hear(&mut self, p: f32) {
@@ -130,7 +133,7 @@ impl Segmenter {
         let n = self.flags.len();
         let begin = first.saturating_sub(EDGE);
         let len = n - begin;
-        let target = chunks(TARGETS[self.count.min(TARGETS.len() - 1)]);
+        let target = chunks(if self.live { LIVE_TARGET } else { TARGETS[self.count.min(TARGETS.len() - 1)] });
         let quiet = n - 1 - self.last_speech;
         let after_speech = (self.last_speech + 1 + EDGE).min(n);
 
@@ -160,24 +163,28 @@ impl Segmenter {
     }
 
     fn emit(&mut self, cut: usize, out: &mut Vec<Block>) {
-        let Some(first) = self.first_speech else {
-            return;
-        };
+        let Some(block) = self.block(cut) else { return };
+        self.count += 1;
+        self.advance((block.end() - self.base) / CHUNK);
+        out.push(block);
+    }
+
+    /// The speech collected so far, up to step `cut`.
+    fn block(&self, cut: usize) -> Option<Block> {
+        let first = self.first_speech?;
         let cut = cut.clamp(first + 1, self.flags.len());
         let begin = first.saturating_sub(EDGE);
         let utterances = utterances(&self.flags[begin..cut], &self.probs[begin..cut])
             .into_iter()
             .map(|(s, e)| (s * CHUNK, e * CHUNK))
             .collect();
-        out.push(Block {
+        Some(Block {
             start: self.base + begin * CHUNK,
             pcm: self.buf[begin * CHUNK..cut * CHUNK].to_vec(),
             utterances,
             core: (0, (cut - begin) * CHUNK),
             music: false,
-        });
-        self.count += 1;
-        self.advance(cut);
+        })
     }
 
     /// Forgets the first `steps` steps and collects the details of the rest again.
@@ -199,6 +206,42 @@ impl Segmenter {
         if self.first_speech.is_none() && self.flags.len() > chunks(4.0) {
             self.advance(self.flags.len() - EDGE);
         }
+    }
+}
+
+/// Cuts speech from the microphone. The piece that is still being spoken can be looked at before it is finished.
+pub struct LiveSplitter<'v> {
+    vad: &'v Vad,
+    state: VadState,
+    speech: Segmenter,
+    /// Less than one step of the detector.
+    rest: Vec<f32>,
+}
+
+impl<'v> LiveSplitter<'v> {
+    pub fn new(vad: &'v Vad) -> Self {
+        Self { vad, state: VadState::new(), speech: Segmenter { live: true, ..Segmenter::default() }, rest: Vec::new() }
+    }
+
+    pub fn push(&mut self, pcm: &[f32], out: &mut Vec<Block>) {
+        self.rest.extend_from_slice(pcm);
+        let whole = self.rest.len() / CHUNK * CHUNK;
+        let ready: Vec<f32> = self.rest.drain(..whole).collect();
+        let probs: Vec<f32> = ready.chunks_exact(CHUNK).map(|c| self.vad.chunk(&mut self.state, c)).collect();
+        self.speech.push(&ready, &probs, out);
+    }
+
+    /// The unfinished piece, if anybody has spoken.
+    pub fn open(&self) -> Option<Block> {
+        self.speech.block(self.speech.flags.len())
+    }
+
+    pub fn finish(&mut self, out: &mut Vec<Block>) {
+        if !self.rest.is_empty() {
+            let pad = CHUNK - self.rest.len();
+            self.push(&vec![0.0; pad], out);
+        }
+        self.speech.finish(0, out);
     }
 }
 

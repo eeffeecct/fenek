@@ -349,7 +349,7 @@ mod tests {
             return;
         }
 
-        let tmp_dir = std::env::temp_dir().join(format!("fenek_ffmpeg_test_{}", std::process::id()));
+        let tmp_dir = std::env::temp_dir().join(format!("tinyasr_tool_ffmpeg_test_{}", std::process::id()));
         fs::create_dir_all(&tmp_dir).unwrap();
         let wav_path: PathBuf = tmp_dir.join("tone_тест.wav");
 

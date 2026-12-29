@@ -97,14 +97,16 @@ export function menu(at, items) {
 
 // --- Dialogs ---
 
+let boxes = 0;
+
 /** A dialog with a title. `ok` returns false to keep it open. */
-export function dialog({ title, body, okText, ok, cancelText = t('Cancel'), bad }) {
+export function dialog({ title, body, okText, ok, cancelText = t('Cancel'), closeText = t('Close'), bad }) {
   const box = el('dialog', 'box');
   const form = el('form');
   form.method = 'dialog';
   const h = el('h3', '', title);
-  h.id = 'boxTitle';
-  box.setAttribute('aria-labelledby', 'boxTitle');
+  h.id = `box${++boxes}`;
+  box.setAttribute('aria-labelledby', h.id);
   const content = el('div', 'box-body');
   content.append(...[body].flat());
   const end = el('div', 'box-end');
@@ -114,7 +116,7 @@ export function dialog({ title, body, okText, ok, cancelText = t('Cancel'), bad 
     cancel.onclick = () => box.close();
     end.append(cancel);
   }
-  const main = el('button', bad ? 'link bad' : 'link', okText || t('Close'));
+  const main = el('button', bad ? 'link bad' : 'link', okText || closeText);
   end.append(main);
   form.append(h, content, end);
   form.onsubmit = (e) => {

@@ -461,7 +461,7 @@ mod tests {
 
     #[test]
     fn serve_file_streams_206_and_416() {
-        let tmp = std::env::temp_dir().join(format!("fenek_media_test_{}.bin", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("tinyasr_tool_media_test_{}.bin", std::process::id()));
         fs::write(&tmp, b"0123456789ABCDEF").expect("write temp file");
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");

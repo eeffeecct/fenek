@@ -23,15 +23,18 @@ pub fn fold(text: &str) -> String {
 }
 
 struct Doc {
-    stamp: (usize, u32, u32),
+    stamp: Stamp,
     text: String,
     folded: String,
     /// Where every word starts in the text and when it is spoken.
     words: Vec<(usize, f32)>,
 }
 
-fn stamp(meta: &HistorySummary) -> (usize, u32, u32) {
-    (meta.word_count, meta.processed_secs.to_bits(), meta.processing_secs.to_bits())
+/// Changes whenever the text does.
+type Stamp = (usize, usize, u32, u32);
+
+fn stamp(meta: &HistorySummary) -> Stamp {
+    (meta.edits, meta.word_count, meta.processed_secs.to_bits(), meta.processing_secs.to_bits())
 }
 
 impl Doc {

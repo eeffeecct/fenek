@@ -130,6 +130,7 @@ export class Player {
 
   /** The details of the recording changed: length, presence of the file. */
   sync(rec) {
+    if (!rec.source_exists && !media.paused) media.pause();
     const appeared = rec.source_exists && this.rec && !this.rec.source_exists;
     this.rec = rec;
     this.enabled = rec.source_exists && !this.failed;
@@ -143,7 +144,8 @@ export class Player {
   source() {
     this.failed = false;
     this.enabled = true;
-    media.src = `/api/media/${this.rec.id}${this.compat ? '?compat=1' : ''}`;
+    // A microphone recording grows: with a new length it is a new file.
+    media.src = `/api/media/${this.rec.id}?v=${this.rec.total_secs ?? 0}${this.compat ? '&compat=1' : ''}`;
   }
 
   ready() {

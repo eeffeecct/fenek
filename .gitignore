@@ -5,6 +5,9 @@
 # The library with the models: downloaded by prepare.ps1
 /tinyasr/
 
+# The neural network for notes and the program that runs it
+/llm/
+
 # The first command line experiment, a separate project
 /tinyasr-cli/
 

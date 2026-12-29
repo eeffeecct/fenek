@@ -1,14 +1,14 @@
-# Creates a Fenek shortcut on the desktop. Files can be dropped on it.
+# Creates a TinyASR Tool shortcut on the desktop. Files can be dropped on it.
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
-$exe = Join-Path $PSScriptRoot 'tinyasr-web\target\release\fenek.exe'
+$exe = Join-Path $PSScriptRoot 'tinyasr-web\target\release\tinyasr-tool.exe'
 if (-not (Test-Path $exe)) {
     Write-Host 'The program is not built yet. Run start.bat first'
     exit 1
 }
-$dir = if ($env:FENEK_LINK_DIR) { $env:FENEK_LINK_DIR } else { [Environment]::GetFolderPath('Desktop') }
-$link = Join-Path $dir 'Fenek.lnk'
+$dir = if ($env:TINYASR_TOOL_LINK_DIR) { $env:TINYASR_TOOL_LINK_DIR } else { [Environment]::GetFolderPath('Desktop') }
+$link = Join-Path $dir 'TinyASR Tool.lnk'
 
 $s = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
 $s.TargetPath = $exe
