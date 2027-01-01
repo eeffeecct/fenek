@@ -7,11 +7,15 @@
 
 use tinyasr::Word;
 
+use crate::segment::SR;
+
 /// Windows: length and step, s. Long ones give the model enough context, short ones help where the long ones are silent:
 /// they are used only for the places where the long ones did not agree on the words.
 pub const WINDOWS: [(f32, f32); 2] = [(18.0, 9.0), (6.0, 3.0)];
 /// The same word differs in time between windows by no more than this, s.
 const SAME_WORD: f32 = 0.8;
+/// A place without words is worth attention from this length, s.
+const GAP: f32 = 1.5;
 
 /// What was heard in one window. Times are seconds from the start of the block.
 pub struct Heard {
@@ -88,22 +92,62 @@ fn support(heard: &[Heard]) -> Vec<Vec<(usize, usize)>> {
         .collect()
 }
 
-/// Are there places in the stretch without trusted words: heard by two windows, or by one but confidently.
-pub fn has_gaps(heard: &[Heard], from: f32, to: f32) -> bool {
+/// Pauses between phrases where nothing sounds: seconds from the start of the block, within `core` (samples).
+///
+/// Music goes on between the lines of a song, while a speaker who stops talking leaves silence. So these pauses tell
+/// talk that the splitter took for music from real music. Without a voice there is nothing to compare with: no pauses.
+pub fn quiet_pauses(pcm: &[f32], utterances: &[(usize, usize)], core: (usize, usize)) -> Vec<(f32, f32)> {
+    /// 96 ms, as in the splitter.
+    const STEP: usize = SR * 96 / 1000;
+    /// A pause is this much quieter than the voice, dB.
+    const DROP: f32 = 15.0;
+    /// The voice is measured by its louder part: a phrase also has quiet sounds and margins.
+    const VOICE: f32 = 0.75;
+
+    let levels = |from: usize, to: usize| pcm[from..to].chunks_exact(STEP).map(|c| 10.0 * (c.iter().map(|x| x * x).sum::<f32>() / STEP as f32 + 1e-10).log10());
+    let at = |share: f32, mut levels: Vec<f32>| {
+        levels.sort_by(f32::total_cmp);
+        levels.get((levels.len().saturating_sub(1) as f32 * share) as usize).copied()
+    };
+    let Some(voice) = at(VOICE, utterances.iter().flat_map(|&(s, e)| levels(s, e)).collect()) else {
+        return Vec::new();
+    };
+    let starts = utterances.iter().map(|u| u.0).chain([pcm.len()]);
+    let ends = [0].into_iter().chain(utterances.iter().map(|u| u.1));
+    ends.zip(starts)
+        .map(|(from, to)| (from.max(core.0), to.min(core.1)))
+        .filter(|&(from, to)| to.saturating_sub(from) as f32 > GAP * SR as f32)
+        .filter(|&(from, to)| at(0.5, levels(from, to).collect()).is_some_and(|l| l < voice - DROP))
+        .map(|(from, to)| (from as f32 / SR as f32, to as f32 / SR as f32))
+        .collect()
+}
+
+/// Places in the stretch without trusted words: heard by two windows, or by one but confidently.
+/// There is nothing to look for in the `quiet` pauses.
+pub fn gaps(heard: &[Heard], quiet: &[(f32, f32)], from: f32, to: f32) -> Vec<(f32, f32)> {
     let mut agreed: Vec<(f32, f32)> = heard
         .iter()
         .zip(support(heard))
         .flat_map(|(h, s)| h.words.iter().zip(s).filter(|((_, w), (same, _))| *same > 0 || h.is_certain(w)).map(|((_, w), _)| (w.start, w.end)).collect::<Vec<_>>())
         .collect();
+    agreed.extend(quiet);
     agreed.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut found = Vec::new();
     let mut at = from;
     for (s, e) in agreed {
-        if s - at > 1.5 && s > from && at < to {
-            return true;
+        if s - at > GAP && s > from && at < to {
+            found.push((at, s.min(to)));
         }
         at = at.max(e);
     }
-    to - at > 1.5
+    if to - at > GAP {
+        found.push((at, to));
+    }
+    found
+}
+
+pub fn has_gaps(heard: &[Heard], quiet: &[(f32, f32)], from: f32, to: f32) -> bool {
+    !gaps(heard, quiet, from, to).is_empty()
 }
 
 /// Cost of moving from window `a` to window `b`: before the move the words of the first are taken, after it of the second.
@@ -406,6 +450,23 @@ mod tests {
     }
 
     #[test]
+    fn only_talk_has_quiet_pauses() {
+        // A phrase of 3 s, a pause of 4 s, a phrase of 3 s; the sound in the pause has `rest` of the strength of the voice.
+        let sound = |rest: f32| -> Vec<f32> {
+            (0..10 * SR).map(|i| (i as f32 * 0.1).sin() * if (3 * SR..7 * SR).contains(&i) { 0.1 * rest } else { 0.1 }).collect()
+        };
+        let phrases = [(0, 3 * SR), (7 * SR, 10 * SR)];
+        let all = (0, 10 * SR);
+        assert_eq!(quiet_pauses(&sound(0.01), &phrases, all), [(3.0, 7.0)]);
+        // Only the block's own part counts, and its short piece of the pause is not a pause.
+        assert_eq!(quiet_pauses(&sound(0.01), &phrases, (5 * SR, 10 * SR)), [(5.0, 7.0)]);
+        assert!(quiet_pauses(&sound(0.01), &phrases, (6 * SR, 10 * SR)).is_empty());
+        // Music goes on between the lines, and without a voice it is not clear what is quiet.
+        assert!(quiet_pauses(&sound(0.5), &phrases, all).is_empty());
+        assert!(quiet_pauses(&sound(0.01), &[], all).is_empty());
+    }
+
+    #[test]
     fn stray_words_in_music_are_dropped() {
         let heard = [Heard::new(0.0, 12.0, line(5.0, "the mandate"), 1.0), Heard::new(0.0, 12.0, Vec::new(), 1.0)];
         assert!(stitch(&heard).is_empty());
@@ -416,11 +477,14 @@ mod tests {
     fn gaps_are_places_without_agreement() {
         let words = "one two three four five six seven eight nine ten";
         let both = [Heard::new(0.0, 6.0, line(0.5, words), 1.0), Heard::new(0.0, 7.0, line(0.5, words), 1.0)];
-        assert!(!has_gaps(&both, 0.0, 6.0));
-        assert!(has_gaps(&both, 0.0, 9.0));
+        assert!(!has_gaps(&both, &[], 0.0, 6.0));
+        assert!(has_gaps(&both, &[], 0.0, 9.0));
+        // Silence after the words is not a gap, unless something sounds after it.
+        assert!(!has_gaps(&both, &[(5.5, 9.0)], 0.0, 9.0));
+        assert_eq!(gaps(&both, &[(5.5, 9.0)], 0.0, 12.0), [(9.0, 12.0)]);
         let [mut alone, _] = both;
-        assert!(has_gaps(std::slice::from_ref(&alone), 0.0, 6.0));
+        assert!(has_gaps(std::slice::from_ref(&alone), &[], 0.0, 6.0));
         alone.certain = vec![(0.0, 6.0)];
-        assert!(!has_gaps(&[alone], 0.0, 6.0));
+        assert!(!has_gaps(&[alone], &[], 0.0, 6.0));
     }
 }

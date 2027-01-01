@@ -508,8 +508,13 @@ fn transcribe_block(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<BlockText, AsrJobFailure> {
     let words = if block.music {
-        let _turn = crew.music_turn(index);
-        transcribe_music(engine, block, langs, crew, cancelled)?
+        match transcribe_talk(engine, block, langs, cancelled)? {
+            Talk::Done(words) => words,
+            talk => {
+                let _turn = crew.music_turn(index);
+                transcribe_music(engine, block, langs, talk, crew, cancelled)?
+            }
+        }
     } else {
         transcribe_speech(engine, block, langs, true, cancelled)?
     };
@@ -628,10 +633,58 @@ fn decode(
 
 // --- Music ---
 
+/// Wide search decides to stay silent too often in singing: narrow search hears a third more words
+/// and still writes nothing for music without singing.
+const MUSIC_BEAM: usize = 1;
+
 /// Pieces of 6 s used to detect the language of music.
 fn music_pieces((from, to): (usize, usize)) -> Vec<(usize, usize)> {
     const PIECE: usize = 6 * SR;
     (from..to).step_by(PIECE).map(|s| (s, (s + PIECE).min(to))).collect()
+}
+
+/// What listening to a music block as ordinary speech gave.
+enum Talk {
+    /// It is talk, and there is nothing else to look for.
+    Done(Vec<(usize, Word)>),
+    /// There are also words the detector did not hear: what was heard without them and the quiet pauses.
+    Partly(Heard, Vec<(f32, f32)>),
+    /// It is music.
+    No,
+}
+
+/// The splitter is wary and takes talk with an even voice or with noise for music. Music leaves no quiet pauses,
+/// so a block that has them is transcribed as speech first: it takes several times less work. What sounds between
+/// the phrases is checked once without the detector, in case somebody sings there.
+fn transcribe_talk(
+    engine: &AsrEngine,
+    block: &Block,
+    langs: &[&'static str],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Talk, AsrJobFailure> {
+    /// This much silence in a block means talk, s. In songs it is met only at the very beginning or end.
+    const SILENCE: f32 = 5.0;
+
+    let quiet = music::quiet_pauses(&block.pcm, &block.utterances, block.core);
+    if quiet.iter().map(|(from, to)| to - from).sum::<f32>() < SILENCE {
+        return Ok(Talk::No);
+    }
+    let words = transcribe_speech(engine, block, langs, true, cancelled)?;
+    let secs = |samples: usize| samples as f32 / SR as f32;
+    let (core_from, core_to) = (secs(block.core.0), secs(block.core.1));
+    let everywhere = (0.0, secs(block.pcm.len()));
+    let heard = Heard { certain: vec![everywhere], ..Heard::new(everywhere.0, everywhere.1, words.clone(), 1.0) };
+    let sample = |secs: f32| ((secs * SR as f32) as usize).min(block.pcm.len());
+    for (from, to) in music::gaps(std::slice::from_ref(&heard), &quiet, core_from, core_to) {
+        let open = engine.open_models().map_err(AsrJobFailure::Failed)?;
+        for lang in langs {
+            let found = decode(open, MUSIC_BEAM, block, lang, sample(from), sample(to), cancelled)?;
+            if found.iter().any(|w| !w.text.trim().is_empty()) {
+                return Ok(Talk::Partly(heard, quiet));
+            }
+        }
+    }
+    Ok(Talk::Done(words.into_iter().filter(|(_, w)| (core_from..core_to).contains(&((w.start + w.end) / 2.0))).collect()))
 }
 
 /// Listens to a block in windows of different length and builds one text from what was heard.
@@ -639,6 +692,7 @@ fn transcribe_music(
     engine: &AsrEngine,
     block: &Block,
     langs: &[&'static str],
+    talk: Talk,
     crew: &Crew,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<(usize, Word)>, AsrJobFailure> {
@@ -646,9 +700,6 @@ fn transcribe_music(
     const HOPELESS: f32 = 0.25;
     /// Talk reaches this probability of a language, singing almost never does.
     const CLEAR_SPEECH: f32 = 0.7;
-    /// Wide search decides to stay silent too often in singing: narrow search hears a third more words
-    /// and still writes nothing for music without singing.
-    const MUSIC_BEAM: usize = 1;
 
     let open = engine.open_models().map_err(AsrJobFailure::Failed)?;
     let secs = |samples: usize| samples as f32 / SR as f32;
@@ -682,7 +733,11 @@ fn transcribe_music(
     };
 
     let mut heard: Vec<Heard> = Vec::new();
-    if !certain.is_empty() {
+    let mut quiet = Vec::new();
+    if let Talk::Partly(words, pauses) = talk {
+        heard.push(words);
+        quiet = pauses;
+    } else if !certain.is_empty() {
         heard.push(usual()?);
     }
     for (length, step) in music::WINDOWS {
@@ -700,7 +755,7 @@ fn transcribe_music(
             if to <= from || useful < (3 * SR).min(block.core.1 - block.core.0) {
                 continue;
             }
-            if !music::has_gaps(&heard, secs(from).max(core_from), secs(to).min(core_to)) {
+            if !music::has_gaps(&heard, &quiet, secs(from).max(core_from), secs(to).min(core_to)) {
                 continue;
             }
             for l in 0..langs.len() {
